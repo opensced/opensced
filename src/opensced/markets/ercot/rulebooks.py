@@ -84,6 +84,7 @@ RTC_B = Rules(
     shift_factor_cutoff=0.0001,
     storage_charge_efficiency=0.85,
     block_refine=3,
+    limit_rounding=0.05,                     # the SCED disclosure writes HSL and LSL to 0.1 MW; HDL and LDL carry more decimals
     self_arranged_price=-10000.0, reserve_offer_floor=-1e9,
     statuses=STATUSES,
     two_step=True,

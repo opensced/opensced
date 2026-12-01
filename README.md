@@ -21,6 +21,10 @@ pip install opensced
 Python 3.10 or later. It depends on numpy, pandas and scipy only. The examples and tests are in the
 [repository](https://github.com/opensced/opensced).
 
+**On 0.1.0? Upgrade with `pip install --upgrade opensced`.** Version 0.1.1 changes the results of a chained day
+(`clear_day` with `carry`), which now follow the published prices much more closely. Clearing one run at a time is
+unchanged. See the [changelog](https://github.com/opensced/opensced/blob/main/CHANGELOG.md).
+
 ## Five minutes, no data
 
 ```python
@@ -123,6 +127,31 @@ out = opensced.clear_sequence(list_of_inputs, rules)       # any market, any lis
 `carry` picks what the engine works out from the interval before instead of reading from each interval's tables:
 each resource's starting output, how far its ramp rate lets it move, and each battery's state of charge.
 
+A day read from a market's files is a past day: its tables already hold what really happened. `clear_day` uses that
+by default. A carried ramp range or state of charge is the one in the interval's own table, moved by what the run did
+differently so far. A resource dispatched as its table says keeps its table's values, so only a difference in dispatch
+is carried. This is the `anchor` option:
+
+```python
+ercot.clear_day(day, ..., carry=('output', 'ramp', 'soc'))                          # anchored: day came from read_day()
+ercot.clear_day(day, ..., carry=('output', 'ramp', 'soc'), anchor=())               # rebuilt from scratch at every step
+opensced.clear_sequence(list_of_inputs, rules, anchor=('ramp', 'soc'))              # off unless asked for
+```
+
+`clear_sequence`, and `clear_day` given a list of inputs, do not anchor unless asked, because the tables may be a
+forecast and a forecast has no real outcome to anchor on. Rebuilt from scratch, small errors add up over the day.
+
+On 34 ERCOT days (9,937 runs), with our own shift factors, a chained day is within $1
+of ERCOT's system lambda on 96.8% of runs. Clearing every run from ERCOT's own tables gives 98.4% with the same
+shift factors. On each day's 24 highest-priced runs the average difference is $0.80 chained and $0.31 unchained.
+Your numbers depend on the shift factors you supply. What is still open:
+
+- Most of the gap is on high-price days. On three of the 34 days the chained run misses 30 or more runs that the
+  unchained one has within $1.
+- The largest differences come from battery state of charge at evening peaks. When most batteries are nearly empty,
+  a shortfall of a few MWh in a handful of them moves the price by tens of dollars.
+- A chained what-if on a past day has not been checked against a real event.
+
 Run the examples:
 
 ```bash
@@ -217,6 +246,7 @@ the same package, on the same input tables.
 - It does not forecast anything. It clears the inputs it is given.
 - It does not decide which units are online. Commitment is an input, through each resource's limits.
 - A chained run assumes every resource does exactly what it was told. Real fleets drift from their instructions.
+  On a day read from files, only what the run did differently from the day's own tables is carried.
 - For ERCOT, demand is the sum of ERCOT's base points rather than ERCOT's own demand target, which is not published.
   [docs/ercot_conformance.md](https://github.com/opensced/opensced/blob/main/docs/ercot_conformance.md) lists what is still open.
 - Dates before December 5, 2025 cleared under different rules (energy only, with a scarcity adder) and are not

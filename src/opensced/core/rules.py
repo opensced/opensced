@@ -134,6 +134,9 @@ class Rules:
     storage_passes            how many times an interval may be solved again to stop batteries charging and
                               discharging at once (see core/features/storage.py). 0 turns the check off
     tolerance_mw              MW differences smaller than this are treated as zero
+    limit_rounding            MW. How coarsely a market reports sustained limits (0.05 for limits written to 0.1 MW). A
+                              sequence anchored on a past day's ramp ranges counts a range end this close to a limit as
+                              cut off at it (see core/sequence.py). 0: limits are exact
     dispatch_minutes          minutes of ramp in the dispatch range (used by the helpers that compute ramp_low/high)
     proxy_*, irr_proxy_price, ruc_*, clr_no_bid_price, shadow_price_caps
                               numbers the market's helpers use to build proxy offers, proxy curves and constraint caps
@@ -180,6 +183,7 @@ class Rules:
     storage_charge_offset: bool = False
     storage_passes: int = 4
     tolerance_mw: float = 1e-6
+    limit_rounding: float = 0.0
     dispatch_minutes: float = 5.0
     proxy_price_step: float = 0.01
     proxy_mw_step: float = 1.0

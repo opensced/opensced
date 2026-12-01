@@ -137,6 +137,22 @@ are mitigated are inputs; the market's competitiveness test is not run by the en
 before instead of from its own tables: each resource's starting output, the range its ramp rate lets it reach, and
 each battery's state of charge.
 
+When the tables describe a real day, `anchor` keeps a carried quantity as a difference from them. `clear_sequence`
+anchors nothing unless asked. A market's `clear_day` anchors what it carries when the day came from `read_day`. For a
+battery,
+
+    soc = soc in this interval's table + (soc carried into the interval before - soc in its table)
+                                       - (energy dispatched in the interval before - energy its table says was dispatched)
+
+with energy = MW x hours when discharging and efficiency x MW x hours when charging, held between `soc_min` and
+`soc_max`. For a ramp range,
+
+    ramp_low, ramp_high = ramp_low, ramp_high in this interval's table + (dispatch in the interval before - its table's output)
+
+held inside the sustained limits. An end that sits on a sustained limit (within `limit_rounding`) stays there when the
+difference is towards the limit, and is otherwise what the resource reaches from its carried output at its ramp rate.
+A resource dispatched exactly as its table says keeps its table's values.
+
 ## What the rulebook holds
 
 Every constant above is a field of `opensced.Rules`: penalty curves, step size and refinement passes, the reserve

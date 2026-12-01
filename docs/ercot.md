@@ -133,10 +133,29 @@ out = ercot.clear_day(day, shift_factors=sf, resource_nodes=nodes, carry=('outpu
 ```
 
 Without `carry`, every run starts from ERCOT's own telemetry for that run: a replay. With it, a run starts from the
-engine's dispatch in the run before. Dispatch ranges are rebuilt from the disclosure's ramp rates (`ramp_up`,
-`ramp_down`) by ERCOT's formula in 6.5.7.2, and state of charge is moved by what each battery was dispatched.
-Everything else (offers, limits, demand, constraints) is still read per run. This is the mode a forecast needs,
-because tomorrow's telemetry does not exist yet.
+engine's dispatch in the run before. Everything else (offers, limits, demand, constraints) is still read per run.
+
+A day from `read_day` has its telemetry, so `clear_day` anchors what it carries on such a day unless told otherwise:
+the call above is the same as passing `anchor=('ramp', 'soc')`.
+
+With `anchor=()` nothing is anchored, which is how 0.1.0 chained a day: dispatch ranges are rebuilt from the
+disclosure's ramp rates (`ramp_up`, `ramp_down`) by ERCOT's formula in 6.5.7.2, and state of charge is moved by what
+each battery was dispatched. This is the mode a forecast needs, because tomorrow's telemetry does not exist yet, and
+it drifts from ERCOT's record over a day.
+
+- `'soc'`: a battery's state of charge is the one ERCOT reported for the run, moved by the energy the chain has
+  dispatched differently from ERCOT's base points so far. ERCOT's reported charge already holds each battery's real
+  efficiency and anything else the files do not say.
+- `'ramp'`: a resource's HDL and LDL are the ones in the run's file, moved by how far the chain's dispatch in the run
+  before was from ERCOT's base point. An end that sits on HSL or LSL is not moved away from it.
+
+The SCED disclosure writes HSL and LSL to 0.1 MW while HDL and LDL carry more decimals, so an HDL can sit a few
+hundredths of a MW above the HSL it was cut at. The rulebook's `limit_rounding` (0.05 MW) tells the chain to treat
+such an end as sitting on the limit. Without it, on the two days measured, about a third of wind and solar units lost a
+fraction of a MW at every run, 8 to 10 MW in all, and batteries made up the difference all day.
+
+A chained what-if on a past day (a unit out, more demand) uses the same call with edited inputs: what the edit changes
+in dispatch is what gets carried.
 
 ## Offer mitigation: one step or two
 

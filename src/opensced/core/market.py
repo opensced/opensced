@@ -33,7 +33,7 @@ class Market:
         """Clear one interval. rules: defaults to the rulebook in force at inputs.time (the latest if it has none)."""
         return clear(inputs, self.rules_for(inputs.time, rules), check=check)
 
-    def clear_day(self, day, shift_factors=None, resource_nodes=None, rules=None, times=None, progress=True, carry=(), **options):
+    def clear_day(self, day, shift_factors=None, resource_nodes=None, rules=None, times=None, progress=True, carry=(), anchor=None, **options):
         """Clear every interval of a day.
 
         day             what read_day() returned, or any iterable of Inputs
@@ -43,6 +43,10 @@ class Market:
         times           clear only these intervals
         carry           () clears each interval from its own tables (a replay). ('output', 'ramp', 'soc') or any of
                         them starts each interval from where the one before ended (see opensced.clear_sequence)
+        anchor          which of the carried 'ramp' and 'soc' are kept as a difference from the day's own tables instead of
+                        being rebuilt at every step (see opensced.clear_sequence). Default: all that are carried when
+                        `day` came from read_day(), which holds a real past day; none for a list of Inputs, which may
+                        be a forecast. () turns it off
         options         passed to the market's adapter, e.g. controllable_loads=False for ERCOT
         -> opensced.DayResult"""
         sf_at = lambda t: shift_factors[t] if isinstance(shift_factors, dict) else shift_factors
@@ -60,8 +64,10 @@ class Market:
                 return i
             source = [(i.time if i.time is not None else k, lambda k=k, i=i: given(k, i)) for k, i in enumerate(day)]
         if carry:
-            from opensced.core.sequence import clear_sequence
-            return clear_sequence([make for _, make in source], lambda t: self.rules_for(t, rules), carry, progress)
+            from opensced.core.sequence import ANCHOR, clear_sequence
+            if anchor is None:
+                anchor = tuple(a for a in ANCHOR if a in carry) if hasattr(day, 'inputs') and hasattr(day, 'times') else ()
+            return clear_sequence([make for _, make in source], lambda t: self.rules_for(t, rules), carry, progress, anchor)
         out, n = {}, len(source)
         for k, (t, make) in enumerate(source):
             out[t] = clear(make(), self.rules_for(t, rules))

@@ -298,6 +298,117 @@ def test_state_of_charge_is_carried_and_runs_out():
     assert out.system_lambda.iloc[0] == pytest.approx(50.0)
 
 
+def test_anchored_state_of_charge_carries_only_what_was_done_differently():
+    # The tables hold a real day: the battery was told 4 MW each hour and its real charge fell 20 -> 17 -> 14, less
+    # than 4 MWh an hour (a rule that rebuilds the charge from dispatch would say 16 and 12).
+    def step(hour, soc, price):
+        res = pd.DataFrame({'name': ['bat', 'gen'], 'low': [0.0, 0.0], 'high': [10.0, 100.0], 'output': [4.0, 26.0]})
+        off = pd.DataFrame({'resource': ['bat', 'bat', 'gen', 'gen'], 'mw': [0.0, 10.0, 0.0, 100.0], 'price': [price, price, 50.0, 50.0]})
+        c = Inputs(res, 30, off, time=pd.Timestamp(f'2026-01-01 0{hour}:00'))
+        c.storage = pd.DataFrame([{'resource': 'bat', 'soc': soc, 'soc_min': 0.0, 'soc_max': 40.0}])
+        return c
+    rules = Rules(interval_hours=1.0)
+    day = lambda: [step(0, 20.0, 5.0), step(1, 17.0, 60.0), step(2, 14.0, 60.0)]
+    out = opensced.clear_sequence(day(), rules, carry=('soc',), anchor=('soc',))
+    soc = [r._inputs.storage.soc.iloc[0] for r in out.results.values()]
+    assert out.dispatch['bat'].tolist() == pytest.approx([10.0, 0.0, 0.0])   # cheap in the first hour, so 6 MW more than it was told
+    assert soc == pytest.approx([20.0, 11.0, 12.0])                          # 6 MWh behind the table, then 4 MWh ahead of that
+    scratch = opensced.clear_sequence(day(), rules, carry=('soc',))
+    assert [r._inputs.storage.soc.iloc[0] for r in scratch.results.values()] == pytest.approx([20.0, 10.0, 10.0])
+    same = [step(0, 20.0, 60.0), step(1, 17.0, 60.0)]                        # dispatched below what it was told: the gap is carried up
+    out = opensced.clear_sequence(same, rules, carry=('soc',), anchor=('soc',))
+    assert out.results[pd.Timestamp('2026-01-01 01:00')]._inputs.storage.soc.iloc[0] == pytest.approx(21.0)
+    with pytest.raises(ValueError):
+        opensced.clear_sequence(day(), rules, carry=('output',), anchor=('soc',))
+
+
+def test_anchored_ramp_range_keeps_the_given_range_and_moves_it_with_the_dispatch():
+    # The tables hold a real day. 'slow' was told 40 MW, but really sat lower, so its real range in the next interval
+    # is [28, 46], not the [30, 50] its ramp rate gives from 40.
+    def step(hour, demand, lo, hi):
+        res = pd.DataFrame({'name': ['slow', 'fast'], 'low': [0.0, 0.0], 'high': [100.0, 100.0], 'ramp_low': [lo, 0.0], 'ramp_high': [hi, 100.0],
+                            'ramp_up': [2.0, 50.0], 'ramp_down': [2.0, 50.0], 'output': [40.0, demand - 40.0]})
+        off = pd.DataFrame({'resource': ['slow', 'slow', 'fast', 'fast'], 'mw': [0.0, 100.0, 0.0, 100.0], 'price': [10.0, 10.0, 80.0, 80.0]})
+        return Inputs(res, demand, off, time=pd.Timestamp(f'2026-01-01 0{hour}:00'))
+    rules = Rules(dispatch_minutes=5.0)
+    day = lambda first: [step(0, 60, *first), step(1, 90, 28.0, 46.0)]
+    same = opensced.clear_sequence(day((40.0, 40.0)), rules, anchor=('ramp',))          # dispatched 40, as it was told
+    assert same.dispatch['slow'].tolist() == pytest.approx([40.0, 46.0])                  # so the real range holds
+    scratch = opensced.clear_sequence(day((40.0, 40.0)), rules)
+    assert scratch.dispatch['slow'].tolist() == pytest.approx([40.0, 50.0])               # rebuilt from 40: 10 MW up
+    moved = opensced.clear_sequence(day((40.0, 55.0)), rules, anchor=('ramp',))         # free to reach 55: 15 MW more than told
+    assert moved.dispatch['slow'].tolist() == pytest.approx([55.0, 61.0])                 # and the real range moves up by 15
+    second = list(moved.results.values())[1]._inputs.resources.set_index('name')
+    assert (second.loc['slow', 'ramp_low'], second.loc['slow', 'ramp_high']) == pytest.approx((43.0, 61.0))
+
+
+def test_a_day_read_from_files_is_anchored_by_default_and_a_list_of_inputs_is_not():
+    def step(hour, demand, lo, hi):
+        res = pd.DataFrame({'name': ['slow', 'fast'], 'low': [0.0, 0.0], 'high': [100.0, 100.0], 'ramp_low': [lo, 0.0], 'ramp_high': [hi, 100.0],
+                            'ramp_up': [2.0, 50.0], 'ramp_down': [2.0, 50.0], 'output': [40.0, demand - 40.0]})
+        off = pd.DataFrame({'resource': ['slow', 'slow', 'fast', 'fast'], 'mw': [0.0, 100.0, 0.0, 100.0], 'price': [10.0, 10.0, 80.0, 80.0]})
+        return Inputs(res, demand, off, time=pd.Timestamp(f'2026-01-01 0{hour}:00'))
+    steps = [step(0, 60, 40.0, 40.0), step(1, 90, 28.0, 46.0)]
+
+    class Day:                                                             # what a market's read_day() returns: a real past day
+        times = [s.time for s in steps]
+        def inputs(self, t, **options):
+            return steps[self.times.index(t)]
+    market, rules, carry = opensced.market('ercot'), Rules(dispatch_minutes=5.0), ('output', 'ramp')
+    slow = lambda day, **kw: market.clear_day(day, rules=rules, carry=carry, progress=False, **kw).dispatch['slow'].tolist()
+    assert slow(Day()) == pytest.approx([40.0, 46.0])                      # the day's own range for the second interval
+    assert slow(Day(), anchor=()) == pytest.approx([40.0, 50.0])           # switched off: rebuilt from the ramp rate
+    assert slow(steps) == pytest.approx([40.0, 50.0])                      # a list of Inputs may be a forecast: not anchored
+    assert slow(steps, anchor=('ramp',)) == pytest.approx([40.0, 46.0])
+
+
+def test_an_anchored_sequence_takes_a_resource_that_was_not_in_the_interval_before_as_its_table_gives_it():
+    def step(k, names):
+        res = pd.DataFrame({'name': names, 'low': 0.0, 'high': 100.0, 'ramp_low': [20.0, 0.0, 30.0][:len(names)], 'ramp_high': [60.0, 100.0, 45.0][:len(names)],
+                            'ramp_up': 2.0, 'ramp_down': 2.0, 'output': [40.0, 20.0, 35.0][:len(names)]})
+        off = pd.DataFrame({'resource': np.repeat(names, 2), 'mw': [0.0, 100.0] * len(names), 'price': np.repeat([10.0, 80.0, 5.0][:len(names)], 2)})
+        return Inputs(res, 120, off, time=pd.Timestamp(f'2026-01-01 00:{5 * k:02d}'))
+    out = opensced.clear_sequence([step(0, ['a', 'b']), step(1, ['a', 'b', 'new'])], Rules(dispatch_minutes=5.0), anchor=('ramp',))
+    second = list(out.results.values())[1]
+    assert second.solved
+    new = second._inputs.resources.set_index('name').loc['new']
+    assert (new['ramp_low'], new['ramp_high'], new['output']) == pytest.approx((30.0, 45.0, 35.0))   # nothing to carry: its own table
+    assert 30.0 - 1e-6 <= second.dispatch['new'] <= 45.0 + 1e-6
+
+
+def test_anchored_ramp_range_does_not_move_an_end_that_was_cut_at_a_limit():
+    # 'unit' really sat at its 100 MW limit all day, so its real range is [80, 100]: cut at 100. In the first interval
+    # the sequence is only allowed 90, so it is 10 MW behind. It must still be able to reach 100 in the next one.
+    def step(hour, lo, hi):
+        res = pd.DataFrame({'name': ['unit', 'fast'], 'low': [0.0, 0.0], 'high': [100.0, 100.0], 'ramp_low': [lo, 0.0], 'ramp_high': [hi, 100.0],
+                            'ramp_up': [4.0, 50.0], 'ramp_down': [4.0, 50.0], 'output': [100.0, 50.0]})
+        off = pd.DataFrame({'resource': ['unit', 'unit', 'fast', 'fast'], 'mw': [0.0, 100.0, 0.0, 100.0], 'price': [10.0, 10.0, 80.0, 80.0]})
+        return Inputs(res, 150, off, time=pd.Timestamp(f'2026-01-01 0{hour}:00'))
+    rules = Rules(dispatch_minutes=5.0)
+    out = opensced.clear_sequence([step(0, 70.0, 90.0), step(1, 80.0, 100.0), step(2, 80.0, 100.0)], rules, anchor=('ramp',))
+    assert out.dispatch['unit'].tolist() == pytest.approx([90.0, 100.0, 100.0])           # 10 behind, then back at its limit
+    second = list(out.results.values())[1]._inputs.resources.set_index('name')
+    assert (second.loc['unit', 'ramp_low'], second.loc['unit', 'ramp_high']) == pytest.approx((70.0, 100.0))
+    low = opensced.clear_sequence([step(0, 70.0, 75.0), step(1, 80.0, 100.0)], rules, anchor=('ramp',))   # 25 behind: more than one step
+    assert low.dispatch['unit'].tolist() == pytest.approx([75.0, 95.0])                   # climbs 20 MW, its ramp rate x 5 minutes
+
+
+def test_anchored_ramp_range_is_not_cut_at_a_rounded_limit():
+    # Limits are reported to 0.1 MW and the range is not: 'up' may reach 0.35 under a limit written 0.3, 'down' only 0.59
+    # under a limit written 0.6. Dispatched as the tables say, both keep exactly the range they were given (in a market
+    # that dispatches inside the range alone).
+    def step(minute):
+        res = pd.DataFrame({'name': ['up', 'down', 'fast'], 'low': 0.0, 'high': [0.3, 0.6, 100.0], 'ramp_low': 0.0, 'ramp_high': [0.35, 0.59, 100.0],
+                            'ramp_up': [0.0, 0.0, 50.0], 'ramp_down': [5.0, 5.0, 50.0], 'output': [0.35, 0.59, 9.06]})
+        off = pd.DataFrame({'resource': ['up', 'up', 'down', 'down', 'fast', 'fast'], 'mw': [0.0, 1.0, 0.0, 1.0, 0.0, 100.0], 'price': [0.0, 0.0, 0.0, 0.0, 80.0, 80.0]})
+        return Inputs(res, 10, off, time=pd.Timestamp(f'2026-01-01 00:{minute:02d}'))
+    out = opensced.clear_sequence([step(0), step(5), step(10)], Rules(dispatch_minutes=5.0, dispatch_limits='ramp', limit_rounding=0.05), anchor=('ramp',))
+    assert out.dispatch['up'].tolist() == pytest.approx([0.35] * 3)
+    assert out.dispatch['down'].tolist() == pytest.approx([0.59] * 3)
+    last = list(out.results.values())[2]._inputs.resources.set_index('name')
+    assert last['ramp_high'].tolist() == pytest.approx([0.35, 0.59, 100.0]) and last['output'].tolist() == pytest.approx([0.35, 0.59, 9.06])
+
+
 def test_carrying_output_moves_each_constraints_flow_with_it():
     sf = pd.DataFrame([[1.0, 0.0]], index=['line'], columns=['slow', 'fast'])
     def step(demand, time):
