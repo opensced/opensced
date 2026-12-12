@@ -532,3 +532,23 @@ def test_a_missing_scoring_file_names_the_report(day, tmp_path):
     partial = ercot.read_day(str(tmp_path))
     with pytest.raises(FileNotFoundError, match='NP6-322-CD'):
         partial.published_lambda()
+
+
+def test_a_day_becomes_the_commitment_tables_and_commit_switches_units(day):
+    units, system = day.commitment_tables()
+    assert len(system) == 24 and {'demand', 'renewable', 'net_peak', 'battery_power', 'need_RegUp', 'need_NonSpin'} <= set(system.columns)
+    assert not units.duplicated(['unit', 'hour']).any() and (units.high >= units.low).all()
+    assert (units.loc[units.type == 'NUC', 'fixed']).all()                # nuclear is kept as on the day
+    longer = day.commitment_tables(min_hours={units.unit.iloc[0]: 12})[0]
+    assert longer.loc[longer.unit == units.unit.iloc[0], 'min_on'].eq(12).all()
+    schedule = opensced.commit(units, system, time_limit=120)
+    t = day.times[len(day.times) // 2]
+    changed = day.apply_schedule(day.inputs(t), schedule)
+    note = changed.notes['schedule']
+    assert note['turned_on'] + note['turned_off'] > 0                    # a least-cost schedule is not what the fleet did
+    out = ercot.clear_day(day, times=[t], commit=schedule, progress=False)
+    assert out.schedule is schedule and list(out.results.values())[0].solved
+    with pytest.raises(ValueError, match='read_day'):
+        ercot.clear_day([day.inputs(t)], commit=True, progress=False)
+    with pytest.raises(ValueError, match='carry'):
+        ercot.clear_day(day, times=[t], sparse=True, progress=False)

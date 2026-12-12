@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.0 (not released)
+
+Unit commitment, and chained runs that skip intervals.
+
+- New `opensced.commit(units, system)`: a least-cost hourly on/off schedule for one day, from two plain tables. It is
+  an optimisation only: start-up cost, minimum-energy cost, offer steps, minimum times on and off, combined-cycle
+  configurations, reserve products, a battery fleet, wind and solar with curtailment, and load that buys below a bid.
+  No unit is on or off because of what it did on other days. `help(opensced.commit)` has the tables.
+- The schedule also requires that the highest demand net of wind and solar inside each hour can be covered
+  (`within_hour`, on by default). Planned on hourly averages alone, a schedule switches units off on the hour in which
+  the sun rises, before it has risen.
+- New `opensced.apply_schedule(inputs, schedule)` puts a schedule's on/off into one interval in place of its own.
+- `clear_day(day, commit=True)` does all of it for a day from `read_day`: builds the tables from the day's files,
+  solves, applies. `commit=` also takes options for the tables, or a schedule you solved yourself. The schedule is on
+  the result as `.schedule`.
+- ERCOT: `day.commitment_tables()` builds the two tables from the 60-Day SCED Disclosure. ERCOT does not publish
+  minimum times on and off; an assumed number of hours per technology is used, and `min_hours` replaces it for units
+  you know. `must_run` names units that are on whenever available.
+- New `sparse` option for `clear_sequence`, `carry_forward` and `clear_day`, for a chain that clears only some of a
+  market's intervals (every third run, say). Ramp ranges and battery energy are then sized for the whole step.
+  Before, a unit could move one interval of ramp per step and a battery was dispatched on one interval of energy while
+  a whole step was taken from its state of charge. Off by default; nothing changes for intervals one interval apart.
+- Without `commit` and `sparse`, results are the same as 0.1.1.
+
+On 58 ERCOT days, with the adapter's assumed minimum hours, the schedule gives a unit the on/off it really had in
+83.4% of the unit-hours it decides, 88.5% weighted by size. It commits about 3 GW less than owners did.
+[docs/commitment.md](docs/commitment.md) has the tables, the program and what it leaves out.
+
 ## 0.1.1
 
 Chaining a past day is much closer to the published prices, and `clear_day(day, carry=...)` gives different results

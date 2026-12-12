@@ -152,6 +152,25 @@ Your numbers depend on the shift factors you supply. What is still open:
   a shortfall of a few MWh in a handful of them moves the price by tens of dollars.
 - A chained what-if on a past day has not been checked against a real event.
 
+Deciding which units are on, instead of taking it from the day's files:
+
+```python
+out = ercot.clear_day(day, shift_factors=sf, resource_nodes=nodes, carry=('output', 'ramp', 'soc'), commit=True)
+out.schedule.on                                            # unit x hour: the least-cost on/off for the day
+
+units, system = day.commitment_tables()                    # the same in steps: the day as two tables,
+schedule = opensced.commit(units, system)                  # the schedule (edit the tables first for a what-if),
+out = ercot.clear_day(day, ..., commit=schedule)           # and the day cleared with it
+```
+
+`commit` is an optimisation over the day: start-up and minimum-energy cost, offer steps, minimum times on and off,
+combined-cycle configurations, reserves, batteries, wind and solar. No unit is on or off because of what it did on
+other days. [docs/commitment.md](https://github.com/opensced/opensced/blob/main/docs/commitment.md) has the tables,
+what the schedule holds and what it leaves out.
+
+A long study does not need every interval. `times=day.times[::3], sparse=True` clears every third run as a chain in
+which each interval stands for the time until the next: ramp ranges and battery energy are sized for the whole step.
+
 Run the examples:
 
 ```bash
@@ -244,7 +263,9 @@ the same package, on the same input tables.
 
 - It does not estimate shift factors or map resources to nodes.
 - It does not forecast anything. It clears the inputs it is given.
-- It does not decide which units are online. Commitment is an input, through each resource's limits.
+- Clearing an interval does not decide which units are online: that is an input, through each resource's limits.
+  `commit` decides it for a day, as a least-cost plan with no network and no forecast error. It is not a record of
+  what owners would have done.
 - A chained run assumes every resource does exactly what it was told. Real fleets drift from their instructions.
   On a day read from files, only what the run did differently from the day's own tables is carried.
 - For ERCOT, demand is the sum of ERCOT's base points rather than ERCOT's own demand target, which is not published.

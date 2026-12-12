@@ -116,8 +116,10 @@ class DayResult:
     reserve_prices   DataFrame: time x product
     reserve_awards   DataFrame: time x product, total MW
     dispatch         DataFrame: time x resource
-    results          the individual Result objects, by time"""
+    results          the individual Result objects, by time
+    schedule         the commitment Schedule the day was cleared with, if any"""
     results: dict
+    schedule: object = None
 
     def _series(self, f):
         return {t: f(r) for t, r in self.results.items() if r.solved}

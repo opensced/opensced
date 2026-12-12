@@ -281,6 +281,38 @@ def test_a_sequence_starts_each_interval_where_the_last_one_ended():
         opensced.carry_forward(steps[1], list(chained.results.values())[0], Rules(), carry=('speed',))
 
 
+def test_a_sparse_sequence_gives_each_resource_the_ramp_of_the_whole_step():
+    steps = [seq_case(40, '2026-01-01 00:00'), seq_case(90, '2026-01-01 00:15'), seq_case(90, '2026-01-01 00:30')]   # every third interval
+    rules = Rules(dispatch_minutes=5.0)
+    plain = opensced.clear_sequence(steps, rules)
+    assert plain.dispatch['slow'].tolist() == pytest.approx([40.0, 50.0, 60.0])          # 5 minutes of ramp in 15: three times too slow
+    sparse = opensced.clear_sequence(steps, rules, sparse=True)
+    assert sparse.dispatch['slow'].tolist() == pytest.approx([40.0, 70.0, 90.0])         # 2 MW a minute for 15 minutes, then its limit
+    second = list(sparse.results.values())[1]._inputs.resources.set_index('name')
+    assert second.at['slow', 'ramp_low'] == pytest.approx(10.0) and second.at['slow', 'ramp_high'] == pytest.approx(70.0)
+    near = [seq_case(40, '2026-01-01 00:00'), seq_case(90, '2026-01-01 00:05'), seq_case(90, '2026-01-01 00:10')]
+    assert opensced.clear_sequence(near, rules, sparse=True).dispatch['slow'].tolist() == pytest.approx([40.0, 50.0, 60.0])   # one interval apart: nothing changes
+
+
+def test_a_sparse_sequence_makes_a_battery_cover_the_whole_step():
+    def step(time):
+        res = pd.DataFrame({'name': ['bat', 'gen'], 'low': [-10.0, 0.0], 'high': [10.0, 100.0]})
+        off = pd.DataFrame({'resource': ['bat', 'bat', 'gen', 'gen'], 'mw': [-10.0, 10.0, 0.0, 100.0], 'price': [5.0, 5.0, 50.0, 50.0]})
+        c = Inputs(res, 30, off, time=pd.Timestamp(time) if time else None)
+        c.storage = pd.DataFrame([{'resource': 'bat', 'soc': 15.0, 'soc_min': 0.0, 'soc_max': 40.0}])
+        c.reserve_limits = pd.DataFrame([{'resource': 'gen', 'product': 'Up', 'mw': 50.0}])
+        c.reserve_demand = pd.DataFrame({'product': 'Up', 'mw': [0.0, 5.0], 'price': [1.0, 1.0]})
+        return c
+    hourly = lambda: [step(f'2026-01-01 0{h}:00') for h in range(3)]
+    rules = Rules(products=(Product('Up', 'up', duration_hours=1.0),), interval_hours=5 / 60)
+    plain = opensced.clear_sequence(hourly(), rules, carry=('soc',))
+    assert plain.dispatch['bat'].tolist() == pytest.approx([10.0, 10.0, 0.0])            # 5 MWh held, 10 MW for the hour: twice what it has
+    sparse = opensced.clear_sequence(hourly(), rules, carry=('soc',), sparse=True)
+    assert sparse.dispatch['bat'].tolist() == pytest.approx([10.0, 5.0, 0.0])            # the second hour gets the 5 MWh that are left
+    fixed = opensced.clear_sequence([step(None) for _ in range(3)], rules, carry=('soc',), sparse=1.0)   # no times: the step is given
+    assert fixed.dispatch['bat'].tolist() == pytest.approx([10.0, 5.0, 0.0])
+
+
 def test_state_of_charge_is_carried_and_runs_out():
     def step(time):
         res = pd.DataFrame({'name': ['bat', 'gen'], 'low': [-10.0, 0.0], 'high': [10.0, 100.0]})

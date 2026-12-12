@@ -153,6 +153,23 @@ held inside the sustained limits. An end that sits on a sustained limit (within 
 difference is towards the limit, and is otherwise what the resource reaches from its carried output at its ramp rate.
 A resource dispatched exactly as its table says keeps its table's values.
 
+`sparse` is for a chain that clears only some of a market's intervals, each standing for the time until the next. With
+k = time since the interval before / `interval_hours`, and k above 1:
+
+    ramp_high = output + k x (ramp_high - output)      held between the range it had and the sustained maximum
+    ramp_low  = output - k x (output - ramp_low)       held between the sustained minimum and the range it had
+
+and the interval is cleared with `interval_hours` set to the step, so the storage rows above ask a battery for a whole
+step of energy behind its dispatch. With `sparse=True` the step comes from the intervals' times and the first
+interval is cleared as the rulebook says; a number of hours sets it for every interval. Without `sparse`, and for
+intervals one `interval_hours` apart, nothing changes.
+
+## Commitment
+
+Which units are on is an input to everything above. `opensced.commit` decides it for a day with a separate
+mixed-integer program, hourly and without the network; `apply_schedule` puts the result into an interval's tables.
+[commitment.md](commitment.md) writes it out.
+
 ## What the rulebook holds
 
 Every constant above is a field of `opensced.Rules`: penalty curves, step size and refinement passes, the reserve

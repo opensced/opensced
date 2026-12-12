@@ -42,7 +42,24 @@ rounded while the range is not, so an end within rules.limit_rounding of a limit
 taken to be that end: the range in the table is the finer of the two numbers.
 
 Both need tables that hold a real outcome (a past day); a forecast has none and carries from scratch.
+
+`sparse` is for a sequence that clears only some of a market's intervals: every third one, say, to study a long
+period quickly. Each interval cleared then stands for all the time until the next. Without `sparse` two things are
+still sized for one interval and are wrong for a longer step:
+
+    ramp     the carried range is one interval of ramp wide. With `sparse` it is widened by
+             (time since the interval before / rules.interval_hours), inside the sustained limits, so a unit
+             coming back from zero climbs as fast as its ramp rate allows and not a third as fast
+    storage  a battery needs energy for one interval behind its dispatch, but a whole step of energy is taken from
+             its state of charge afterwards. With `sparse` the interval is cleared with rules.interval_hours set to
+             the step, so a battery is only dispatched for what it can deliver over the whole step
+
+Nothing changes when the intervals are one rulebook interval apart. `sparse=True` takes the step from the intervals'
+times (the first interval, which has none before it, is cleared as the rulebook says). A number of hours sets the
+step for every interval.
 """
+import dataclasses
+
 import numpy as np
 import pandas as pd
 
@@ -55,11 +72,13 @@ CARRY = ('output', 'ramp', 'soc')
 ANCHOR = ('ramp', 'soc')
 
 
-def carry_forward(inputs, previous, rules, carry=CARRY, hours=None, anchor=()):
+def carry_forward(inputs, previous, rules, carry=CARRY, hours=None, anchor=(), sparse=False):
     """`inputs` for the next interval, updated with what `previous` (the Result of the interval before) left behind.
 
     hours: time between the two intervals. Default: rules.interval_hours.
     anchor: carried quantities to keep as a difference from the tables given instead of rebuilding them: 'ramp', 'soc'.
+    sparse: the intervals are further apart than one rulebook interval and each stands for the whole step: the
+            carried ramp range is widened to what the resource can reach in `hours`. See the module notes.
     -> a new Inputs; `inputs` is not changed."""
     bad = set(carry) - set(CARRY)
     if bad:
@@ -122,6 +141,13 @@ def carry_forward(inputs, previous, rules, carry=CARRY, hours=None, anchor=()):
         hi = np.maximum(hi, lo)
         res['ramp_high'] = np.where(ok, hi, pd.to_numeric(res['ramp_high'], errors='coerce') if 'ramp_high' in res else high)
         res['ramp_low'] = np.where(ok, lo, pd.to_numeric(res['ramp_low'], errors='coerce') if 'ramp_low' in res else low)
+    steps = hours / rules.interval_hours if sparse and rules.interval_hours > 0 else 1.0
+    if steps > 1.01 and 'ramp' in carry and 'ramp_low' in res and 'ramp_high' in res:     # one interval of ramp -> the whole step
+        a, b = (pd.to_numeric(res[k], errors='coerce').to_numpy(float) for k in ('ramp_low', 'ramp_high'))
+        low, high = pd.to_numeric(res['low'], errors='coerce').to_numpy(float), pd.to_numeric(res['high'], errors='coerce').to_numpy(float)
+        ok = now_disp & np.isfinite(new) & np.isfinite(a) & np.isfinite(b) & np.isfinite(low) & np.isfinite(high) & (b >= a)   # carried or not: a range from the table is one interval wide too
+        res['ramp_high'] = np.where(ok, np.clip(new + steps * (b - new), b, np.maximum(high, b)), b)       # never narrower than it was,
+        res['ramp_low'] = np.where(ok, np.clip(new - steps * (new - a), np.minimum(low, a), a), a)        # never past a sustained limit
     if 'soc' in carry and inputs.storage is not None and previous._inputs.storage is not None and len(inputs.storage):
         st = inputs.storage.copy()
         held = previous._inputs.storage.set_index('resource')['soc']
@@ -155,7 +181,7 @@ def carry_forward(inputs, previous, rules, carry=CARRY, hours=None, anchor=()):
     return out
 
 
-def clear_sequence(intervals, rules=None, carry=CARRY, progress=False, anchor=()):
+def clear_sequence(intervals, rules=None, carry=CARRY, progress=False, anchor=(), sparse=False):
     """Clear intervals in order, carrying state from each into the next.
 
         intervals   Inputs in time order (or callables returning Inputs, to build each one only when it is needed)
@@ -163,6 +189,9 @@ def clear_sequence(intervals, rules=None, carry=CARRY, progress=False, anchor=()
         carry       which of 'output', 'ramp', 'soc' to carry forward. () clears every interval as given
         anchor      which of 'ramp', 'soc' to keep as a difference from the tables given (a past day's real ramp
                     ranges and state of charge) instead of rebuilding them at every step. See the module notes
+        sparse      True, or the step in hours, when only some of the market's intervals are given and each stands
+                    for the time until the next: ramp ranges and battery energy are sized for the whole step.
+                    See the module notes
     The time between intervals is taken from their `time` when both have one. An interval that does not solve breaks
     the chain: the next one starts from its own tables. -> opensced.DayResult"""
     out, previous = {}, None
@@ -173,7 +202,13 @@ def clear_sequence(intervals, rules=None, carry=CARRY, progress=False, anchor=()
         hours = None
         if previous is not None and x.time is not None and previous.time is not None:
             hours = (pd.Timestamp(x.time) - pd.Timestamp(previous.time)).total_seconds() / 3600
-        res = clear(carry_forward(x, previous, r, carry, hours, anchor), r)
+        step = None if sparse is False else hours if sparse is True else float(sparse)
+        if hours is None and step is not None and previous is not None:
+            hours = step                                                   # no times to measure it from: the step given
+        x = carry_forward(x, previous, r, carry, hours, anchor, sparse=bool(sparse))
+        if step is not None and step > r.interval_hours * 1.01:
+            r = dataclasses.replace(r, interval_hours=step)                # a battery must cover the whole step
+        res = clear(x, r)
         out[x.time if x.time is not None else k] = res
         previous = res if res.solved else None
         if progress and (k + 1 == len(items) or (k + 1) % 24 == 0):

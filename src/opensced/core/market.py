@@ -33,7 +33,7 @@ class Market:
         """Clear one interval. rules: defaults to the rulebook in force at inputs.time (the latest if it has none)."""
         return clear(inputs, self.rules_for(inputs.time, rules), check=check)
 
-    def clear_day(self, day, shift_factors=None, resource_nodes=None, rules=None, times=None, progress=True, carry=(), anchor=None, **options):
+    def clear_day(self, day, shift_factors=None, resource_nodes=None, rules=None, times=None, progress=True, carry=(), anchor=None, commit=False, sparse=False, **options):
         """Clear every interval of a day.
 
         day             what read_day() returned, or any iterable of Inputs
@@ -47,6 +47,12 @@ class Market:
                         being rebuilt at every step (see opensced.clear_sequence). Default: all that are carried when
                         `day` came from read_day(), which holds a real past day; none for a list of Inputs, which may
                         be a forecast. () turns it off
+        commit          True decides which units are on with a least-cost schedule for the day (opensced.commit) in
+                        place of what they did; needs a day from read_day(). A dict is passed to the adapter's
+                        commitment_tables (ERCOT: min_hours, must_run). A Schedule you solved yourself is applied as it
+                        is. The schedule is kept on the result as .schedule
+        sparse          True, or the step in hours, when `times` are further apart than the market's interval and each
+                        stands for the time until the next (see opensced.clear_sequence). Needs `carry`
         options         passed to the market's adapter, e.g. controllable_loads=False for ERCOT
         -> opensced.DayResult"""
         sf_at = lambda t: shift_factors[t] if isinstance(shift_factors, dict) else shift_factors
@@ -63,17 +69,35 @@ class Market:
                     i.resource_nodes = resource_nodes
                 return i
             source = [(i.time if i.time is not None else k, lambda k=k, i=i: given(k, i)) for k, i in enumerate(day)]
+        schedule = None
+        if commit is not False and commit is not None:
+            from opensced.core.commit import Schedule, apply_schedule, commit as solve
+            if isinstance(commit, Schedule):
+                schedule = commit
+            elif hasattr(day, 'commitment_tables'):
+                schedule = solve(*day.commitment_tables(**(commit if isinstance(commit, dict) else {})))
+            else:
+                raise ValueError('commit=True needs a day from read_day(), which has the whole day to plan on. For a list of Inputs, '
+                                 'solve a schedule with opensced.commit(units, system) and pass it as commit=')
+            put = day.apply_schedule if hasattr(day, 'apply_schedule') else apply_schedule
+            source = [(t, lambda make=make: put(make(), schedule)) for t, make in source]
+        if sparse and not carry:
+            raise ValueError('sparse sizes what is carried from one interval to the next: pass carry too')
         if carry:
             from opensced.core.sequence import ANCHOR, clear_sequence
             if anchor is None:
                 anchor = tuple(a for a in ANCHOR if a in carry) if hasattr(day, 'inputs') and hasattr(day, 'times') else ()
-            return clear_sequence([make for _, make in source], lambda t: self.rules_for(t, rules), carry, progress, anchor)
+            out = clear_sequence([make for _, make in source], lambda t: self.rules_for(t, rules), carry, progress, anchor, sparse)
+            out.schedule = schedule
+            return out
         out, n = {}, len(source)
         for k, (t, make) in enumerate(source):
             out[t] = clear(make(), self.rules_for(t, rules))
             if progress and (k + 1 == n or (k + 1) % 24 == 0):
                 print(f'  cleared {k + 1:,} of {n:,} intervals', flush=True)
-        return DayResult(out)
+        out = DayResult(out)
+        out.schedule = schedule
+        return out
 
     def __repr__(self):
         return (f'Market {self.name!r}: {self.title}\n  intervals of {self.interval_minutes} minutes\n'

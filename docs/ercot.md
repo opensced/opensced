@@ -157,6 +157,49 @@ fraction of a MW at every run, 8 to 10 MW in all, and batteries made up the diff
 A chained what-if on a past day (a unit out, more demand) uses the same call with edited inputs: what the edit changes
 in dispatch is what gets carried.
 
+## Deciding which units are on
+
+```python
+out = ercot.clear_day(day, shift_factors=sf, resource_nodes=nodes, carry=('output', 'ramp', 'soc'), commit=True)
+units, system = day.commitment_tables()          # what commit=True builds from the day's files
+```
+
+[commitment.md](commitment.md) describes the schedule. This is how an ERCOT day becomes its two tables. Everything is
+read from the 60-Day SCED Disclosure of that day.
+
+Thermal units are the resource types CCGT90, CCLE90, SCGT90, SCLE90, GSREH, GSNONR, GSSUP, CLLIG, NUC, DSL and RENEW.
+Per unit and clock hour:
+
+- **Limits**: the hour's median LSL and HSL. An hour with no HSL takes the unit's median HSL while on that day. A
+  missing or impossible LSL takes the unit's usual share of HSL that day, else its technology's.
+- **Prices**: the SCED1 curve, which is the offer before mitigation (the three-part offer curve if there is none), read
+  at the middle of four equal steps between LSL and HSL and never falling from one step to the next. `min_cost` is the
+  minimum-energy offer.
+- **Start cost**: the hot start-up offer for a unit that is on at the start of the day, the intermediate one
+  otherwise. A unit with none takes its technology's median $ per MW that day.
+- **Kept as on the day** (`fixed`): a unit on an Output Schedule (ONOS) for most of the hour, nuclear units, and a unit
+  with no HSL. **Out** (`available` False): OUT, NA, EMR or EMRSWGR for most of the hour.
+- **Reserves**: Reg-Up is 5 minutes of ramp, ECRS 10, Non-Spin 30, RRS 20% of HSL, each inside HSL less LSL. A unit that
+  telemetered OFFQS in the hour can give its HSL as Non-Spin while off.
+- **Plants**: a combined cycle's configurations (`..._CC1_1`, `..._CC1_2`) are one plant.
+
+For the system, per hour: demand is the hour's highest total output, less hydro and anything else that is not thermal,
+wind, solar or storage, which is kept as on the day. Wind and solar are their HSL. The battery fleet is the sum of the
+storage resources that are on. Each product's need is what thermal units and batteries carried.
+
+**Minimum times are assumed.** ERCOT does not publish how long a unit must stay on or off. The adapter uses one number
+of hours per technology for both: 24 for coal and lignite, 8 for gas steam and RENEW, 4 for combined cycles, 1 for
+combustion turbines and diesel (`commitment.MIN_HOURS`). Replace it for the units you know, and name units that run
+whenever they are available (a plant that also supplies steam, say):
+
+```python
+ercot.clear_day(day, ..., commit={'min_hours': {'MY_UNIT_1': 12}, 'must_run': ['MY_STEAM_HOST_1']})
+```
+
+When a schedule is applied, only a unit whose status is OFF is switched on, and only a unit in an on-line status SCED
+dispatches (ON, ONREG, ONRUC, ONHOLD, ONOPTOUT) is switched off. A unit switched on offers at the SCED1 prices the
+schedule used, not at a mitigated curve.
+
 ## Offer mitigation: one step or two
 
 ERCOT clears in two steps (Protocols 6.5.7.3(14)). Step 1 enforces only the competitive constraints and gives each

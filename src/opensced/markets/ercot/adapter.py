@@ -727,6 +727,7 @@ class Day:
 
     times                       the SCED runs in the folder
     inputs(time)                that run's Inputs
+    commitment_tables()         the day as the two tables of opensced.commit
     published_lambda()          Series time -> ERCOT's system lambda
     published_node_prices()     DataFrame time x settlement point
     published_reserve_prices()  DataFrame time x product
@@ -860,6 +861,16 @@ class Day:
             options.setdefault('reserve_requirements', reserve_requirements(self.tables['reserve_plan'], t))
         return inputs(self._by_run[t], None, cut('reserve_offers'), cut('load_resources'), curves,
                       cut('constraints'), cut('aggregate_offers'), shift_factors, resource_nodes, rules, **options)
+
+    def commitment_tables(self, **options):
+        """The day as the two tables of opensced.commit: (units, system). See opensced.markets.ercot.commitment."""
+        from opensced.markets.ercot import commitment
+        return commitment.tables(self, **options)
+
+    def apply_schedule(self, inputs, schedule):
+        """One run's Inputs with a commitment schedule's on/off in place of the day's."""
+        from opensced.markets.ercot import commitment
+        return commitment.apply(inputs, schedule)
 
     def published_lambda(self):
         x = self._need('system_lambda')

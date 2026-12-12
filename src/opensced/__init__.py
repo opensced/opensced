@@ -18,6 +18,7 @@ reserve awards out.
 """
 from opensced import examples
 from opensced.core.features.network import resource_shift_factors, unmapped
+from opensced.core.commit import Schedule, apply_schedule, commit
 from opensced.core.market import list_markets, market
 from opensced.core.model import clear
 from opensced.core.result import DayResult, Result
@@ -28,5 +29,5 @@ from opensced.core.tables import SCHEMA_VERSION, Inputs, schema, validate
 from opensced import markets as _markets  # noqa: F401  (registers the built-in markets)
 
 __version__ = '0.1.1'
-__all__ = ['clear', 'clear_sequence', 'carry_forward', 'market', 'list_markets', 'Inputs', 'Rules', 'Product', 'Limit', 'Rulebooks', 'Result', 'DayResult', 'score', 'Score',
+__all__ = ['clear', 'clear_sequence', 'carry_forward', 'commit', 'apply_schedule', 'Schedule', 'market', 'list_markets', 'Inputs', 'Rules', 'Product', 'Limit', 'Rulebooks', 'Result', 'DayResult', 'score', 'Score',
            'schema', 'validate', 'unmapped', 'resource_shift_factors', 'examples', 'SCHEMA_VERSION', '__version__']
