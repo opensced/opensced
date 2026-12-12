@@ -21,9 +21,9 @@ pip install opensced
 Python 3.10 or later. It depends on numpy, pandas and scipy only. The examples and tests are in the
 [repository](https://github.com/opensced/opensced).
 
-**On 0.1.0? Upgrade with `pip install --upgrade opensced`.** Version 0.1.1 changes the results of a chained day
-(`clear_day` with `carry`), which now follow the published prices much more closely. Clearing one run at a time is
-unchanged. See the [changelog](https://github.com/opensced/opensced/blob/main/CHANGELOG.md).
+**On an older version? Upgrade with `pip install --upgrade opensced`.** Version 0.2.0 adds unit commitment
+(`clear_day(day, commit=True)`) and changes no result unless you ask for it. Version 0.1.1 changed the results of a
+chained day (`clear_day` with `carry`), which follow the published prices much more closely than in 0.1.0. See the [changelog](https://github.com/opensced/opensced/blob/main/CHANGELOG.md).
 
 ## Five minutes, no data
 

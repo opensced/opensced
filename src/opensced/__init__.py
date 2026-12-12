@@ -28,6 +28,6 @@ from opensced.core.sequence import carry_forward, clear_sequence
 from opensced.core.tables import SCHEMA_VERSION, Inputs, schema, validate
 from opensced import markets as _markets  # noqa: F401  (registers the built-in markets)
 
-__version__ = '0.1.1'
+__version__ = '0.2.0'
 __all__ = ['clear', 'clear_sequence', 'carry_forward', 'commit', 'apply_schedule', 'Schedule', 'market', 'list_markets', 'Inputs', 'Rules', 'Product', 'Limit', 'Rulebooks', 'Result', 'DayResult', 'score', 'Score',
            'schema', 'validate', 'unmapped', 'resource_shift_factors', 'examples', 'SCHEMA_VERSION', '__version__']

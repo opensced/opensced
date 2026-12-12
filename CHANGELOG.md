@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (not released)
+## 0.2.0
 
 Unit commitment, and chained runs that skip intervals.
 
