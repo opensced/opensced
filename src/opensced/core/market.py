@@ -49,7 +49,9 @@ class Market:
                         be a forecast. () turns it off
         commit          True decides which units are on with a least-cost schedule for the day (opensced.commit) in
                         place of what they did; needs a day from read_day(). A dict is passed to the adapter's
-                        commitment_tables (ERCOT: min_hours, must_run). A Schedule you solved yourself is applied as it
+                        commitment_tables (ERCOT: min_hours, must_run). Where the adapter has them, the schedule also gets
+                        the battery fleet's offers and, with shift_factors, the day's line limits; storage=False or
+                        network=False in the dict leaves one out. A Schedule you solved yourself is applied as it
                         is. The schedule is kept on the result as .schedule
         sparse          True, or the step in hours, when `times` are further apart than the market's interval and each
                         stands for the time until the next (see opensced.clear_sequence). Needs `carry`
@@ -75,7 +77,10 @@ class Market:
             if isinstance(commit, Schedule):
                 schedule = commit
             elif hasattr(day, 'commitment_tables'):
-                schedule = solve(*day.commitment_tables(**(commit if isinstance(commit, dict) else {})))
+                opts = dict(commit) if isinstance(commit, dict) else {}
+                extra = {k: opts.pop(k) for k in ('storage', 'network') if k in opts}      # storage=False, network=False: plan without them
+                more = day.commitment_extras(shift_factors, resource_nodes, **extra) if hasattr(day, 'commitment_extras') else {}
+                schedule = solve(*day.commitment_tables(**opts), **more)
             else:
                 raise ValueError('commit=True needs a day from read_day(), which has the whole day to plan on. For a list of Inputs, '
                                  'solve a schedule with opensced.commit(units, system) and pass it as commit=')

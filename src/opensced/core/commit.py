@@ -11,7 +11,7 @@ other days.
 A market's clear_day(day, commit=True) builds the two tables from the day's files, solves and applies the schedule to
 every interval. Call `commit` yourself for a fleet or a demand that is not the one in the files.
 
-The schedule is hourly and has no transmission network. One hour of it holds:
+The schedule is hourly. One hour of it holds:
 
     energy       units on at their minimum + dispatch above it on their offer steps + wind and solar - curtailment
                  + battery discharge - battery charge - flexible load served + shortage - surplus = demand
@@ -21,7 +21,12 @@ The schedule is hourly and has no transmission network. One hour of it holds:
     reserves     every product is covered by units that are on (up to cap_<product>), units that are off and can give
                  it from there (offline_<product>), and batteries, which need energy behind what they give.
                  Energy and reserves share a unit's room between minimum and maximum
-    batteries    one fleet: power, energy and efficiency. Charging stores efficiency x energy
+    batteries    one fleet: power, energy and efficiency. Charging stores efficiency x energy. With a `storage`
+                 table the fleet sells and buys on its own offers, as every unit does; without one it discharges at
+                 battery_cost and charges whenever that lowers the day's cost
+    lines        with a `network`, each line limit of the hour holds: the flow moves by shift factor x what a unit
+                 (or the battery fleet) does differently from the output the flow was measured at. Going over costs
+                 the limit's price per MW
     inside the   the hour's highest demand net of wind and solar (net_peak) must be coverable by the units that are
     hour         on, at their maximum, plus battery power with half an hour of energy behind it. Without it the
                  schedule plans on the hour's average wind and solar and switches units off on the hour in which
@@ -58,6 +63,21 @@ The two tables. `units`, one row per unit and hour:
     battery_energy   MWh held at the start of the hour (only the first hour is read). Default 0
     flexible_mw, flexible_bid       load that buys only below its bid. Default 0
     need_<product>   MW of the product required
+
+Two more tables are optional. Without them the schedule has no network and a battery fleet that costs battery_cost.
+
+`storage`, the battery fleet's offers, one row per hour and step:
+
+    hour, mw, price  mw above 0: MW it sells (discharges) at this $/MWh or more. Below 0: MW it buys (charges) at
+                     this $/MWh or less. An hour's steps add up; battery_power and battery_charge still cap them
+
+`network`, a pair of tables (limits, factors):
+
+    limits           hour, constraint, room (MW the flow may still rise: limit - flow), price ($/MW over the limit.
+                     Default: shortage_price)
+    factors          hour, constraint, unit, factor (the unit's shift factor on the constraint), output (the MW the
+                     unit was at when the flow was measured. Default 0). The unit named opensced.core.commit.BATTERIES
+                     is the battery fleet, and its output is discharge less charge
 """
 import dataclasses
 import re
@@ -69,6 +89,9 @@ import scipy.sparse as sp
 from scipy.optimize import Bounds, LinearConstraint, milp
 
 
+BATTERIES = '(batteries)'                                                 # the battery fleet's name in the network's factors table
+
+
 @dataclasses.dataclass
 class Schedule:
     """What `commit` decided.
@@ -77,7 +100,8 @@ class Schedule:
     decided       DataFrame unit x hour, True where the schedule chose (False: out, or fixed and kept as given)
     output        DataFrame unit x hour, the MW planned (a plan: clearing the intervals sets the real dispatch)
     hours         DataFrame by hour: shortage, surplus, reserve_short, peak_short, curtailed, battery_charge,
-                  battery_discharge, battery_energy, flexible_served, capacity_on (MW of decided units that are on)
+                  battery_discharge, battery_energy, flexible_served, capacity_on (MW of decided units that are on),
+                  over_limit (MW over line limits, summed over the hour's limits)
     units         the units table it was solved from (apply_schedule reads limits and prices from it)
     cost, gap, seconds, message"""
     on: pd.DataFrame
@@ -112,7 +136,8 @@ def _fill(a, default):
 
 
 def commit(units, system, look=24, gap=0.005, time_limit=600.0, within_hour=True, shortage_price=5000.0, surplus_price=500.0,
-           reserve_price=1000.0, battery_efficiency=0.85, battery_cost=1.0, battery_reserve_hours=1.0, relax=False):
+           reserve_price=1000.0, battery_efficiency=0.85, battery_cost=1.0, battery_reserve_hours=1.0, relax=False, storage=None,
+           network=None):
     """The least-cost on/off schedule. See the module notes for the two tables and what the schedule holds.
 
         look                    hours after the day that are planned too (the day's first hours again)
@@ -125,6 +150,8 @@ def commit(units, system, look=24, gap=0.005, time_limit=600.0, within_hour=True
         battery_cost            $/MWh discharged (wear; it also stops charging and discharging at once)
         battery_reserve_hours   hours of energy a battery needs behind each MW of reserve
         relax                   on/off may be a fraction: a quick lower bound on the cost, not a schedule
+        storage                 the battery fleet's offers by hour (see the module notes). battery_cost is then not used
+        network                 (limits, factors): the line limits of each hour and the shift factors on them
     -> Schedule"""
     t0 = time.time()
     for name, table, need in (('units', units, ('unit', 'hour', 'low', 'high')), ('system', system, ('hour', 'demand'))):
@@ -180,6 +207,39 @@ def commit(units, system, look=24, gap=0.005, time_limit=600.0, within_hour=True
     fl_mw, fl_bid = col('flexible_mw'), col('flexible_bid')
     need_r = {p: col(f'need_{p}') for p in prods}
     kept = (out_given * fixed).sum(0)                                     # output of the units kept as given
+    sell, buy = [[] for _ in range(H)], [[] for _ in range(H)]            # per hour: (MW, $/MWh) steps of the battery fleet
+    if storage is not None:
+        miss = [c_ for c_ in ('hour', 'mw', 'price') if c_ not in storage]
+        if miss:
+            raise ValueError(f'storage: no column {miss}. See help(opensced.commit) for the table')
+        for h_, mw_, pr_ in zip(storage['hour'], pd.to_numeric(storage['mw']), pd.to_numeric(storage['price'])):
+            if 0 <= int(h_) < H and np.isfinite(mw_) and np.isfinite(pr_) and abs(mw_) > 1e-9:
+                (sell if mw_ > 0 else buy)[int(h_)].append((abs(float(mw_)), float(pr_)))
+    lines = [[] for _ in range(H)]                                        # per hour: (room, price, [(unit index or -1 for the fleet, factor)], flow shift)
+    if network is not None:
+        limits, factors = network
+        for name_, tab_, need_ in (('network limits', limits, ('hour', 'constraint', 'room')), ('network factors', factors, ('hour', 'constraint', 'unit', 'factor'))):
+            miss = [c_ for c_ in need_ if c_ not in tab_]
+            if miss:
+                raise ValueError(f'{name_}: no column {miss}. See help(opensced.commit) for the table')
+        where = {n: i for i, n in enumerate(names)}
+        fac = {k_: g_ for k_, g_ in factors.assign(unit=factors['unit'].astype(str)).groupby(['hour', 'constraint'], sort=False)}
+        lim_price = pd.to_numeric(limits['price']).fillna(shortage_price) if 'price' in limits else pd.Series(shortage_price, index=limits.index)
+        for h_, c_, room_, pr_ in zip(limits['hour'], limits['constraint'], pd.to_numeric(limits['room']), lim_price):
+            g_ = fac.get((h_, c_))
+            if g_ is None or not 0 <= int(h_) < H or not np.isfinite(room_):
+                continue
+            at = pd.to_numeric(g_['output']).fillna(0.0).to_numpy(float) if 'output' in g_ else np.zeros(len(g_))
+            terms, shift = [], 0.0
+            for u_, f_, o_ in zip(g_['unit'], pd.to_numeric(g_['factor']).to_numpy(float), at):
+                i_ = -1 if u_ == BATTERIES else where.get(u_)
+                if i_ is None or not np.isfinite(f_) or abs(f_) < 1e-6 or (i_ >= 0 and fixed[i_, int(h_)]):
+                    continue                                              # not in the schedule, or kept as given: it does nothing differently
+                shift += f_ * o_
+                if i_ < 0 or not gone[i_, int(h_)]:
+                    terms.append((i_, f_))
+            if terms:
+                lines[int(h_)].append((float(room_), float(pr_), terms, shift))
 
     # variables, in order: on (unit, hour); start and stop (plant, hour); MW on each step; then by hour: shortage, surplus,
     # each product's shortfall; reserve by unit and product; battery charge, discharge, energy, curtailment, battery
@@ -203,7 +263,12 @@ def commit(units, system, look=24, gap=0.005, time_limit=600.0, within_hour=True
     RN = lambda i, t, k: n0 + (i * T + t) * K + k
     f0 = n0 + nu * K
     FL, PB, PS = (lambda t: f0 + t), (lambda t: f0 + T + t), (lambda t: f0 + 2 * T + t)
-    nv = f0 + 3 * T
+    k0 = f0 + 3 * T                                                       # then the battery fleet's offer steps and the MW over each line limit
+    n_sell, n_buy, n_line = [len(sell[h]) for h in hrs], [len(buy[h]) for h in hrs], [len(lines[h]) for h in hrs]
+    o_sell = k0 + np.concatenate([[0], np.cumsum(n_sell)]).astype(int)
+    o_buy = int(o_sell[-1]) + np.concatenate([[0], np.cumsum(n_buy)]).astype(int)
+    o_line = int(o_buy[-1]) + np.concatenate([[0], np.cumsum(n_line)]).astype(int)
+    nv = int(o_line[-1])
     cost, lb, ub, integ = np.zeros(nv), np.zeros(nv), np.ones(nv), np.zeros(nv)
     ub[p0:] = np.inf
     ub[n0:f0] = 0.0                                                       # opened below for units that can give a product while off
@@ -277,6 +342,22 @@ def commit(units, system, look=24, gap=0.005, time_limit=600.0, within_hour=True
             [lsl[i, h] for i in act] + [1.0] * (len(act) * NSEG) + [1.0, -1.0, 1.0, -1.0, -1.0, -1.0], need - float(re_[h]), need - float(re_[h]))
         ub[BD(t)], ub[BC(t)], ub[BE(t)], ub[CU(t)] = float(b_dis[h]), float(b_chg[h]), float(b_room[h]), max(float(re_[h]), 0.0)
         cost[BD(t)] = battery_cost
+        if storage is not None:                                           # the fleet sells and buys on its own offers
+            cost[BD(t)] = 0.0
+            for name_, steps_, o_, sign in (('sell', sell[h], o_sell[t], 1.0), ('buy', buy[h], o_buy[t], -1.0)):
+                for j, (mw_, pr_) in enumerate(steps_):
+                    ub[o_ + j], cost[o_ + j] = mw_, sign * pr_
+                add([BD(t) if sign > 0 else BC(t)] + [o_ + j for j in range(len(steps_))], [1.0] + [-1.0] * len(steps_), 0.0, 0.0)
+        for j, (room_, pr_, terms, shift) in enumerate(lines[h]):         # flow + sum(factor x (MW - output)) <= limit + over
+            v = o_line[t] + j
+            cost[v] = pr_
+            cs, vs = [v], [-1.0]
+            for i_, f_ in terms:
+                if i_ < 0:
+                    cs += [BD(t), BC(t)]; vs += [f_, -f_]
+                else:
+                    cs += [U(i_, t)] + [Pv(i_, t, s) for s in range(NSEG)]; vs += [f_ * lsl[i_, h]] + [f_] * NSEG
+            add(cs, vs, -np.inf, room_ + shift)
         if t == 0:
             add([BE(t), BC(t), BD(t)], [1.0, -battery_efficiency, 1.0], b_e0, b_e0)
         else:
@@ -317,9 +398,10 @@ def commit(units, system, look=24, gap=0.005, time_limit=600.0, within_hour=True
     decided = ~gone & ~fixed
     frame = lambda a: pd.DataFrame(a, index=pd.Index(names, name='unit'), columns=pd.RangeIndex(H, name='hour'))
     hours = pd.DataFrame({'shortage': x[s0:s0 + T][:H], 'surplus': x[s0 + T:r0][:H], 'reserve_short': x[r0:q0].reshape(T, K).sum(1)[:H] if K else np.zeros(H),
-                          'peak_short': x[f0 + 2 * T:nv][:H], 'curtailed': x[x0 + 3 * T:x0 + 4 * T][:H], 'battery_charge': x[x0:x0 + T][:H],
+                          'peak_short': x[f0 + 2 * T:k0][:H], 'curtailed': x[x0 + 3 * T:x0 + 4 * T][:H], 'battery_charge': x[x0:x0 + T][:H],
                           'battery_discharge': x[x0 + T:x0 + 2 * T][:H], 'battery_energy': x[x0 + 2 * T:x0 + 3 * T][:H], 'flexible_served': x[f0:f0 + T][:H],
-                          'capacity_on': (u * hsl * decided).sum(0)}, index=pd.RangeIndex(H, name='hour'))
+                          'capacity_on': (u * hsl * decided).sum(0),
+                          'over_limit': [float(x[o_line[t]:o_line[t + 1]].sum()) for t in range(H)]}, index=pd.RangeIndex(H, name='hour'))
     keep = ['unit', 'hour', 'low', 'high'] + steps
     return Schedule(on=frame(u), decided=frame(decided), output=frame(planned), hours=hours, units=units[keep].copy(), cost=float(r.fun),
                     gap=float(getattr(r, 'mip_gap', np.nan)), seconds=time.time() - t0, message=str(r.message))

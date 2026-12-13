@@ -728,6 +728,7 @@ class Day:
     times                       the SCED runs in the folder
     inputs(time)                that run's Inputs
     commitment_tables()         the day as the two tables of opensced.commit
+    commitment_extras()         its optional tables: the battery fleet's offers and the day's line limits
     published_lambda()          Series time -> ERCOT's system lambda
     published_node_prices()     DataFrame time x settlement point
     published_reserve_prices()  DataFrame time x product
@@ -866,6 +867,21 @@ class Day:
         """The day as the two tables of opensced.commit: (units, system). See opensced.markets.ercot.commitment."""
         from opensced.markets.ercot import commitment
         return commitment.tables(self, **options)
+
+    def commitment_extras(self, shift_factors=None, resource_nodes=None, storage=True, network=True):
+        """The optional tables of opensced.commit as keyword arguments: the battery fleet's offers, and with shift
+        factors the day's line limits. storage=False or network=False leaves that one out."""
+        from opensced.markets.ercot import commitment
+        out = {}
+        if storage:
+            s = commitment.storage(self)
+            if len(s):
+                out['storage'] = s
+        if network and shift_factors is not None:
+            lim, fac = commitment.network(self, shift_factors, resource_nodes)
+            if len(lim) and len(fac):
+                out['network'] = (lim, fac)
+        return out
 
     def apply_schedule(self, inputs, schedule):
         """One run's Inputs with a commitment schedule's on/off in place of the day's."""

@@ -134,3 +134,37 @@ def test_a_schedule_switches_units_on_and_off_in_an_interval():
     assert same.notes['schedule'] == dict(turned_on=0, turned_off=0, on_mw=0.0, off_mw=0.0)
     with pytest.raises(ValueError, match='time'):
         opensced.apply_schedule(interval(3, on=True).copy(time=None), s)
+
+
+def test_a_battery_with_offers_sells_only_when_the_price_reaches_them():
+    units = {'gas': dict(low=20.0, high=100.0, price=60.0, start_cost=10.0, on=True),
+             'peak': dict(low=5.0, high=60.0, price=200.0, start_cost=10.0, on=False)}
+    demand = [80.0] * 16 + [130.0] * 4 + [80.0] * 4
+    sy = system(demand, battery_power=[50.0] * 24, battery_charge=[50.0] * 24, battery_room=[300.0] * 24, battery_energy=[200.0] * 24)
+    free = opensced.commit(fleet(units), sy)
+    assert free.hours.battery_discharge[16:20].sum() == pytest.approx(120.0) and not free.on.loc['peak'].any()
+    dear = pd.DataFrame([dict(hour=h, mw=50.0, price=500.0) for h in range(24)] + [dict(hour=h, mw=-50.0, price=0.0) for h in range(24)])
+    s = opensced.commit(fleet(units), sy, storage=dear)                      # it asks $500: the $200 unit is started in its place
+    assert s.hours.battery_discharge.sum() == pytest.approx(0.0) and s.on.loc['peak', 16:19].all()
+    fair = dear.assign(price=lambda d: d.price.where(d.mw < 0, 100.0))
+    s = opensced.commit(fleet(units), sy, storage=fair)                      # at $100 it is used before the $200 unit
+    assert s.hours.battery_discharge[16:20].sum() == pytest.approx(120.0) and not s.on.loc['peak'].any()
+    with pytest.raises(ValueError, match='storage'):
+        opensced.commit(fleet(units), sy, storage=dear.drop(columns='price'))
+
+
+def test_a_line_limit_keeps_the_cheap_unit_down_and_starts_another():
+    units = {'far': dict(low=20.0, high=150.0, price=20.0, start_cost=10.0, on=True),
+             'near': dict(low=10.0, high=80.0, price=70.0, start_cost=10.0, on=False)}
+    demand = [100.0] * 24
+    plain = opensced.commit(fleet(units), system(demand))
+    assert plain.output.loc['far'].tolist() == pytest.approx([100.0] * 24) and not plain.on.loc['near'].any()
+    limits = pd.DataFrame([dict(hour=h, constraint='line', room=0.0, price=3000.0) for h in range(24)])
+    factors = pd.DataFrame([dict(hour=h, constraint='line', unit='far', factor=0.5, output=60.0) for h in range(24)])
+    s = opensced.commit(fleet(units), system(demand), network=(limits, factors))   # the line was full with `far` at 60 MW
+    assert s.output.loc['far'].max() == pytest.approx(60.0) and s.output.loc['near'].min() == pytest.approx(40.0)
+    assert s.hours.over_limit.sum() == pytest.approx(0.0)
+    batt = pd.concat([factors, pd.DataFrame([dict(hour=h, constraint='line', unit=opensced.core.commit.BATTERIES, factor=-0.5, output=0.0) for h in range(24)])])
+    sy = system(demand, battery_power=[30.0] * 24, battery_charge=[30.0] * 24, battery_room=[1000.0] * 24, battery_energy=[1000.0] * 24)
+    s = opensced.commit(fleet(units), sy, network=(limits, batt))                  # discharging on the far side of the line makes room on it
+    assert s.output.loc['far'].max() > 60.0 + 1.0

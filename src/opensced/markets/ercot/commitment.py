@@ -22,6 +22,11 @@ whenever they are available (a plant that also supplies steam, say).
 Per hour for the system: demand is the hour's highest total output less hydro and anything else that is not thermal,
 wind, solar or storage (kept as on the day); wind and solar are their HSL; the battery fleet is the sum of the
 storage resources that are on; each reserve product's need is what thermal units and batteries carried.
+
+Two optional tables come from the run in the middle of each clock hour. `storage(day)` adds up the battery fleet's
+energy offers into steps of price. `network(day, shift_factors, resource_nodes)` is that run's line limits with the
+room left on each, and the shift factors of the thermal units and of the battery fleet (weighted by each battery's
+power range). Wind and solar are left where they were on the day.
 """
 import re
 
@@ -39,6 +44,7 @@ MIN_HOURS = {'CLLIG': 24, 'GSREH': 8, 'GSSUP': 8, 'GSNONR': 8, 'RENEW': 8, 'CCGT
 PRODUCTS = {'RegUp': ('ASAwardsREGUP',), 'RRS': ('ASAwardsRRSPFR', 'ASAwardsRRSUFR', 'ASAwardsRRSFFR'), 'ECRS': ('ASAwardsECRS',), 'NonSpin': ('ASAwardsNSPIN',)}
 RAMP_MINUTES = {'RegUp': 5.0, 'ECRS': 10.0, 'NonSpin': 30.0}
 STEPS = 4
+PRICE_EDGES = (-100.0, 0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 80.0, 100.0, 150.0, 250.0, 500.0, 1000.0)   # $/MWh between the fleet's offer steps
 
 
 def _curve(row, lo, hi):
@@ -148,3 +154,75 @@ def apply(inputs, schedule):
     from opensced.core.commit import apply_schedule
     st = lambda r: r['status'].astype(str).str.strip()
     return apply_schedule(inputs, schedule, is_on=lambda r: st(r).isin(MOVABLE_ON).to_numpy(), is_off=lambda r: st(r).eq('OFF').to_numpy(), on_status='ON')
+
+
+def _middle_runs(day):
+    """clock hour -> the run in the middle of it"""
+    t = pd.Series(pd.to_datetime(list(day.times)))
+    date = t.dt.strftime('%Y-%m-%d').mode().iloc[0]
+    t = t[t.dt.strftime('%Y-%m-%d') == date]
+    return {int(h): g.iloc[len(g) // 2] for h, g in t.groupby(t.dt.hour)}
+
+
+def _batteries(inputs):
+    r = inputs.resources
+    r = r.set_index(r['name'].astype(str))
+    return r[r['type'].astype(str).str.strip().isin(STORAGE_TYPES) & r['dispatchable'].fillna(False).astype(bool)]
+
+
+def storage(day, **options):
+    """-> the `storage` table of opensced.commit: the battery fleet's energy offers by clock hour, as steps of price.
+    Each battery's offer curve is cut at its own limits; what it offers above 0 MW is sold, below 0 MW bought."""
+    edges = np.array((-np.inf,) + PRICE_EDGES + (np.inf,))
+    rows = []
+    for h, t in _middle_runs(day).items():
+        x = day.inputs(t, **options)
+        b, eo = _batteries(x), x.energy_offers
+        if not len(b) or eo is None:
+            continue
+        seg = []
+        for u, g in eo[eo['resource'].astype(str).isin(set(b.index))].sort_values(['resource', 'mw']).groupby('resource', sort=False):
+            mw = np.clip(g['mw'].to_numpy(float), float(b.at[str(u), 'low']), float(b.at[str(u), 'high']))
+            pr = g['price'].to_numpy(float)
+            seg += [(a, c, (p + q) / 2) for a, c, p, q in zip(mw[:-1], mw[1:], pr[:-1], pr[1:]) if c > a]
+        if not seg:
+            continue
+        a, c, p = (np.array(v, float) for v in zip(*seg))
+        for sign, w in ((1.0, np.clip(c, 0, None) - np.clip(a, 0, None)), (-1.0, np.clip(c, None, 0) - np.clip(a, None, 0))):
+            k = np.searchsorted(edges, p, side='right') - 1
+            for j in np.unique(k[w > 1e-6]):
+                m = (k == j) & (w > 1e-6)
+                rows.append((h, sign * float(w[m].sum()), float((p[m] * w[m]).sum() / w[m].sum())))
+    return pd.DataFrame(rows, columns=['hour', 'mw', 'price'])
+
+
+def network(day, shift_factors, resource_nodes=None, cutoff=1e-4, **options):
+    """-> the `network` pair of opensced.commit, (limits, factors), from the run in the middle of each clock hour."""
+    from opensced.core.commit import BATTERIES
+    from opensced.core.features.network import resource_shift_factors
+    lim, fac = [], []
+    for h, t in _middle_runs(day).items():
+        x = day.inputs(t, shift_factors=shift_factors, resource_nodes=resource_nodes, **options)
+        c = x.constraints
+        if c is None or not len(c) or x.shift_factors is None:
+            continue
+        r = x.resources
+        r = r.set_index(r['name'].astype(str))
+        sf = x.shift_factors if x.resource_nodes is None else resource_shift_factors(x.shift_factors, x.resource_nodes)
+        sf = sf.reindex(index=c['name'].to_numpy()).fillna(0.0)
+        sf.columns = sf.columns.astype(str)
+        th = [u for u in r.index[r['type'].astype(str).str.strip().isin(THERMAL)] if u in sf.columns]
+        b = _batteries(x)
+        b = b[b.index.isin(sf.columns)]
+        w = (b['high'] - b['low']).clip(lower=0).to_numpy(float)
+        fleet = (sf[list(b.index)].to_numpy(float) * w).sum(1) / max(w.sum(), 1.0) if len(b) else np.zeros(len(c))
+        price = pd.to_numeric(c['max_shadow_price'], errors='coerce') if 'max_shadow_price' in c else pd.Series(np.nan, index=c.index)
+        out = pd.to_numeric(r['output'], errors='coerce').fillna(0.0)
+        for j, (name, room, pr) in enumerate(zip(c['name'], pd.to_numeric(c['limit']) - pd.to_numeric(c['flow']), price)):
+            lim.append((h, name, float(room), float(pr)))
+            f = sf.iloc[j][th]
+            f = f[f.abs() >= cutoff]
+            fac += [(h, name, u, float(v), float(out[u])) for u, v in f.items()]
+            if abs(fleet[j]) >= cutoff:
+                fac.append((h, name, BATTERIES, float(fleet[j]), float(out[b.index].sum())))
+    return (pd.DataFrame(lim, columns=['hour', 'constraint', 'room', 'price']), pd.DataFrame(fac, columns=['hour', 'constraint', 'unit', 'factor', 'output']))

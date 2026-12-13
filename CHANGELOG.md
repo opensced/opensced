@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- `commit` takes two optional tables. `storage` is the battery fleet's offers by hour: it then sells and buys at the
+  prices it asks, where before it discharged at $1/MWh. `network` is the hour's line limits and shift factors.
+- ERCOT: `day.commitment_extras(shift_factors, resource_nodes)` builds both from the day's files, and
+  `clear_day(..., commit=True)` passes them. **This changes the results of `commit=True`.** Without them a schedule
+  could count on battery energy and on capacity behind full lines that the intervals did not deliver, and a chained
+  day could run short. `commit=dict(storage=False, network=False)` gives the old schedule.
+- `Schedule.hours` has `over_limit`, the MW planned over line limits.
+
 ## 0.2.0
 
 Unit commitment, and chained runs that skip intervals.

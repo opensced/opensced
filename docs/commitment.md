@@ -14,14 +14,18 @@ out.schedule.on         # unit x hour, True where the unit is on
 out.schedule.hours      # by hour: capacity on, shortage, curtailment, battery charge and discharge
 ```
 
-`commit=True` does three things: builds two tables from the day's files, solves the schedule, and puts its on/off into
+`commit=True` does three things: builds the tables from the day's files, solves the schedule, and puts its on/off into
 every interval before it is cleared. Each step is also a function of its own:
 
 ```python
 units, system = day.commitment_tables()                    # the day as two tables
-schedule = opensced.commit(units, system)                  # the schedule
+extras = day.commitment_extras(sf, nodes)                  # optional: the battery fleet's offers, the day's line limits
+schedule = opensced.commit(units, system, **extras)        # the schedule
 inputs = day.apply_schedule(day.inputs(time), schedule)    # one interval with the schedule's on/off
 ```
+
+`clear_day(..., commit=True)` passes the extras by itself. `commit=dict(storage=False)` or `commit=dict(network=False)`
+plans without one of them.
 
 Use the functions when the fleet or the demand is not the one in the files: edit the tables, or build your own, and
 pass the schedule back with `clear_day(day, commit=schedule)`.
@@ -63,7 +67,7 @@ pass the schedule back with `clear_day(day, commit=schedule)`.
 
 ## What the schedule holds
 
-One mixed-integer program for the day, solved with HiGHS through scipy. It is hourly and has no transmission network.
+One mixed-integer program for the day, solved with HiGHS through scipy. It is hourly.
 
 **Energy.** In every hour,
 
@@ -87,7 +91,20 @@ A battery's discharge and reserves share its power, and each MW of reserve needs
 behind it.
 
 **Batteries.** One fleet. Energy held moves by `battery_efficiency x charge - discharge` each hour and stays inside
-`battery_room`.
+`battery_room`. With a `storage` table (`hour`, `mw`, `price`) the fleet sells and buys on its own offers: a row with
+`mw` above 0 is MW it discharges at that price or more, a row below 0 is MW it charges at that price or less. Without
+the table it discharges at `battery_cost` and charges whenever that lowers the day's cost, which plans on energy the
+batteries will not give at the prices they ask.
+
+**Lines.** With `network=(limits, factors)`, every line limit of the hour holds:
+
+    sum over units of factor x (MW - output) + fleet factor x (discharge - charge - output)  <=  room + MW over
+
+`limits` has `hour`, `constraint`, `room` (limit less flow) and `price` per MW over. `factors` has `hour`,
+`constraint`, `unit`, `factor` and `output`, the MW the unit was at when the flow was measured. The unit named
+`opensced.core.commit.BATTERIES` is the battery fleet. Units kept as given, and anything not in the table (wind and
+solar among them), are taken to do what they did. Without the table the schedule counts on cheap capacity behind a
+full line that the intervals cannot use.
 
 **Inside the hour.** The hour's highest net demand, `net_peak`, must be coverable by the units that are on, at their
 maximum, plus battery power that has half an hour of energy behind it. What is left uncovered costs a quarter of
@@ -131,10 +148,15 @@ step is taken from its state of charge afterwards, so a nearly empty battery del
 
 ## What it does not do
 
-- **No network.** The schedule balances the whole system. A unit needed only to relieve a constraint is not kept on
-  for that reason. The intervals are still cleared with your network.
+- **Only the line limits you give it.** With no `network` the schedule balances the whole system as one. With it, the
+  schedule holds the limits that were in force on the day, measured from the day's own flows. A line that was not
+  limiting on the day is not in the table, so a schedule far from the day can overload a line it does not see. Wind
+  and solar are left where they were on the day.
+- **One run stands for the hour.** ERCOT's extras come from the run in the middle of each clock hour: its line limits,
+  flows and battery offers. Limits that came and went inside the hour are missed.
 - **No forecast error.** The schedule sees the day's demand, wind and solar exactly.
-- **One battery fleet.** Batteries are planned as one, with one efficiency. Clearing the intervals uses each battery's
+- **One battery fleet.** Batteries are planned as one, with one efficiency and, on the network, one place (the average
+  of their shift factors, weighted by power). Clearing the intervals uses each battery's
   own offers and state of charge, which can leave less energy at a given hour than the schedule counted on.
 - **Starts are instant.** A unit is at its minimum or above in the first interval of the hour it is switched on. There
   is no start-up or shut-down path.
@@ -142,6 +164,9 @@ step is taken from its state of charge afterwards, so a nearly empty battery del
   contracts. See the accuracy below before reading a schedule as what would have happened.
 
 ## How close it is to what units did
+
+The numbers in this section were measured before the schedule could take battery offers and line limits, so they
+describe `commit=dict(storage=False, network=False)`. They have not been measured again with the two tables.
 
 Measured on 58 ERCOT days from December 2025 to September 2026 (31 of them in August 2026), with the adapter's
 defaults: the assumed minimum hours by technology and no must-run units. A unit-hour counts when the schedule decided

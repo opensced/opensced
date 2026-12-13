@@ -264,7 +264,7 @@ the same package, on the same input tables.
 - It does not estimate shift factors or map resources to nodes.
 - It does not forecast anything. It clears the inputs it is given.
 - Clearing an interval does not decide which units are online: that is an input, through each resource's limits.
-  `commit` decides it for a day, as a least-cost plan with no network and no forecast error. It is not a record of
+  `commit` decides it for a day, as a least-cost plan with no forecast error, inside the line limits it is given. It is not a record of
   what owners would have done.
 - A chained run assumes every resource does exactly what it was told. Real fleets drift from their instructions.
   On a day read from files, only what the run did differently from the day's own tables is carried.
