@@ -18,6 +18,8 @@ The schedule is hourly. One hour of it holds:
     plants       a plant with several configurations (a combined cycle) has at most one on; starts, stops and
                  minimum times are the plant's
     min times    a plant that starts stays on for min_on hours; one that stops stays off for min_off hours
+                 An hour the data takes the whole plant out (available False) counts for neither: the plant may
+                 come back as soon as it is available again
     reserves     every product is covered by units that are on (up to cap_<product>), units that are off and can give
                  it from there (offline_<product>), and batteries, which need energy behind what they give.
                  Energy and reserves share a unit's room between minimum and maximum
@@ -48,6 +50,8 @@ The two tables. `units`, one row per unit and hour:
     fixed            True: kept as given, on or off as `on` says and at `output`. Default False
     on, output       what the unit did (needed where fixed; `on` in the first hour is where the day starts from)
     on_before        on going into the first hour, where that differs from `on` there
+    hours_on_before, hours_off_before   hours the plant has been on, or off, going into the first hour. A plant still
+                     inside min_on or min_off is held for the hours that remain. Default: free to switch at once
     must_run         True: on whenever available. Default False
     cap_<product>    MW of the product it can carry while on. Default 0
     offline_<product>  MW of the product it can carry while off. Default 0
@@ -192,6 +196,7 @@ def commit(units, system, look=24, gap=0.005, time_limit=600.0, within_hour=True
     out_given = np.nan_to_num(_grid(units, 'output', names, H))
     first = lambda col, default: units.groupby('unit')[col].first().reindex(names).fillna(default) if col in units else pd.Series(default, index=names)
     mon, moff = first('min_on', 1).astype(int).clip(lower=1).to_numpy(), first('min_off', 1).astype(int).clip(lower=1).to_numpy()
+    h_on, h_off = first('hours_on_before', np.nan).to_numpy(float), first('hours_off_before', np.nan).to_numpy(float)
     on0 = first('on_before', np.nan).to_numpy(float)
     on0 = np.where(np.isfinite(on0), on0 >= 0.5, was_on[:, 0])
     plant = units.groupby('unit')['plant'].first().reindex(names).astype(object) if 'plant' in units else pd.Series(None, index=names, dtype=object)
@@ -306,6 +311,15 @@ def commit(units, system, look=24, gap=0.005, time_limit=600.0, within_hour=True
         any_fixed = bool(fixed[m].any())
         if any_fixed or must[m].any():
             mo = mf = 1                                                   # kept as given somewhere, or always on: no minimum times
+        out_ = [bool(gone[m, hrs[t]].all()) for t in range(T)]             # hours the whole plant is out by the day's data
+        if g0 and np.isfinite(h_on[m]).any():                             # still inside its minimum time on going into the first hour
+            for t in range(min(mo - int(np.nanmax(h_on[m])), T)):
+                if not out_[t]:
+                    add([U(i, t) for i in m], [1.0] * len(m), 1.0, np.inf)
+        if not g0 and np.isfinite(h_off[m]).any():                        # still inside its minimum time off
+            for t in range(min(mf - int(np.nanmin(h_off[m])), T)):
+                for i in m:
+                    ub[U(i, t)] = 0
         for t in range(T):
             h = hrs[t]
             cost[V(g, t)] = float(np.median(su[m, h]))
@@ -326,12 +340,14 @@ def commit(units, system, look=24, gap=0.005, time_limit=600.0, within_hour=True
                 add(cs, vs, g0, g0)
             else:
                 add(cs + [U(i, t - 1) for i in m], vs + [-1.0] * len(m), 0.0, 0.0)
-            if mo > 1:
+            if mo > 1 and not out_[t]:                                    # an hour the day's data takes the plant out breaks no minimum time on
                 a = max(0, t - mo + 1)
                 add([V(g, k) for k in range(a, t + 1)] + [U(i, t) for i in m], [1.0] * (t - a + 1) + [-1.0] * len(m), -np.inf, 0.0)
             if mf > 1:
                 a = max(0, t - mf + 1)
-                add([W(g, k) for k in range(a, t + 1)] + [U(i, t) for i in m], [1.0] * (t - a + 1) + [1.0] * len(m), -np.inf, 1.0)
+                ks = [k for k in range(a, t + 1) if not out_[k]]           # a stop the day's data forces starts no minimum time off
+                if ks:
+                    add([W(g, k) for k in ks] + [U(i, t) for i in m], [1.0] * len(ks) + [1.0] * len(m), -np.inf, 1.0)
     for t in range(T):
         h = hrs[t]
         cost[SH(t)], cost[SU(t)] = shortage_price, surplus_price

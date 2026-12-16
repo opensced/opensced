@@ -43,6 +43,23 @@ def test_a_unit_that_starts_stays_on_for_its_minimum_time():
     assert on[16] and on[17] and on.sum() == 6                           # needed for two hours, on for six
 
 
+def test_a_plant_taken_out_by_the_data_comes_back_when_it_is_available():
+    out = [True] * 10 + [False] * 3 + [True] * 11                        # out for hours 10-12
+    units = {'base': dict(low=40.0, high=100.0, price=20.0, start_cost=100.0, min_on=24, min_off=24, on=True, available=out),
+             'peak': dict(low=0.0, high=100.0, price=300.0, on=True)}
+    s = opensced.commit(fleet(units), system([80.0] * 24))
+    assert s.on.loc['base'].tolist() == out                              # no 24 hours off after an outage it did not choose
+
+
+def test_a_plant_inside_its_minimum_time_going_in_is_held():
+    units = dict(UNITS, peak=dict(UNITS['peak'], min_on=6, min_off=6, on=True, hours_on_before=2))
+    s = opensced.commit(fleet(units), system([80.0] * 24), look=0)
+    assert s.on.loc['peak'].tolist() == [True] * 4 + [False] * 20         # not needed, but on for the four hours that remain
+    units = dict(UNITS, peak=dict(UNITS['peak'], min_on=6, min_off=6, on=False, on_before=False, hours_off_before=1))
+    s = opensced.commit(fleet(units), system([140.0] * 24), look=0)
+    assert s.on.loc['peak'].tolist() == [False] * 5 + [True] * 19        # needed at once, but off for the five hours that remain
+
+
 def test_a_start_is_not_worth_it_for_a_small_saving():
     units = {'a': dict(low=0.0, high=100.0, price=30.0, on=True), 'b': dict(low=0.0, high=100.0, price=29.0, start_cost=1e6, on=False)}
     s = opensced.commit(fleet(units), system([80.0] * 24))
