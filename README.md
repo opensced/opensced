@@ -21,8 +21,10 @@ pip install opensced
 Python 3.10 or later. It depends on numpy, pandas and scipy only. The examples and tests are in the
 [repository](https://github.com/opensced/opensced).
 
-**On an older version? Upgrade with `pip install --upgrade opensced`.** Version 0.2.0 adds unit commitment
-(`clear_day(day, commit=True)`) and changes no result unless you ask for it. Version 0.1.1 changed the results of a
+**On an older version? Upgrade with `pip install --upgrade opensced`.** Version 0.3.0 lets you change the parts a
+clearing is built from and add your own (`clear(inputs, rules, parts=[...])`). It changes no result unless you pass
+`parts` or use `commit=True`, whose schedule now uses the battery fleet's offers and the day's line limits. Version
+0.2.0 added unit commitment (`clear_day(day, commit=True)`). Version 0.1.1 changed the results of a
 chained day (`clear_day` with `carry`), which follow the published prices much more closely than in 0.1.0. See the [changelog](https://github.com/opensced/opensced/blob/main/CHANGELOG.md).
 
 ## Five minutes, no data
@@ -89,6 +91,14 @@ Prices are the program's duals:
 
 The full formulation is in [docs/clearing_math.md](https://github.com/opensced/opensced/blob/main/docs/clearing_math.md). The code for each part is one short file
 in `src/opensced/core/features/`.
+
+The parts are a list you can change. Leave one out, or add a mechanism of your own and clear real days with it:
+
+```python
+result = opensced.clear(inputs, rules, parts=[*opensced.default_parts(), MyPart()])
+```
+
+[docs/parts.md](https://github.com/opensced/opensced/blob/main/docs/parts.md) shows how to write one, with a worked example.
 
 ## A real ERCOT run
 

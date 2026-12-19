@@ -27,6 +27,26 @@ default: with it, a linear program finds it pays to charge at peak prices only t
 settle_direction() also stops a battery from using charging and discharging blocks at once.
 """
 import numpy as np
+import pandas as pd
+
+
+def state(S, inputs, efficiency=1.0):
+    """each battery's stored energy above its minimum (head) and below its maximum (room), and its charging efficiency."""
+    n = S['n']
+    S['esr'], S['head'], S['room'], S['eff'] = np.zeros(n, bool), np.full(n, np.inf), np.full(n, np.inf), np.full(n, float(efficiency))
+    st = inputs.storage
+    if st is None or not len(st):
+        return
+    i = st['resource'].map(S['at'])
+    ok = i.notna().to_numpy()
+    i = i[ok].astype(int).to_numpy()
+    soc, mn, mx = (pd.to_numeric(st[c], errors='coerce').to_numpy(float)[ok] for c in ('soc', 'soc_min', 'soc_max'))
+    good = np.isfinite(soc) & S['disp'][i]
+    S['esr'][i[good]] = True
+    S['head'][i[good]], S['room'][i[good]] = (soc - mn)[good], (mx - soc)[good]
+    if 'efficiency' in st:
+        eff = pd.to_numeric(st['efficiency'], errors='coerce').to_numpy(float)[ok]
+        S['eff'][i[good]] = np.where(np.isfinite(eff) & (eff > 0), eff, float(efficiency))[good]
 
 
 def variables(P, S, rules):

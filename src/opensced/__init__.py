@@ -21,6 +21,7 @@ from opensced.core.features.network import resource_shift_factors, unmapped
 from opensced.core.commit import Schedule, apply_schedule, commit
 from opensced.core.market import list_markets, market
 from opensced.core.model import clear
+from opensced.core.parts import Part, default_parts
 from opensced.core.result import DayResult, Result
 from opensced.core.rules import Limit, Product, Rulebooks, Rules
 from opensced.core.score import Score, score
@@ -28,6 +29,6 @@ from opensced.core.sequence import carry_forward, clear_sequence
 from opensced.core.tables import SCHEMA_VERSION, Inputs, schema, validate
 from opensced import markets as _markets  # noqa: F401  (registers the built-in markets)
 
-__version__ = '0.2.0'
-__all__ = ['clear', 'clear_sequence', 'carry_forward', 'commit', 'apply_schedule', 'Schedule', 'market', 'list_markets', 'Inputs', 'Rules', 'Product', 'Limit', 'Rulebooks', 'Result', 'DayResult', 'score', 'Score',
+__version__ = '0.3.0'
+__all__ = ['clear', 'Part', 'default_parts', 'clear_sequence', 'carry_forward', 'commit', 'apply_schedule', 'Schedule', 'market', 'list_markets', 'Inputs', 'Rules', 'Product', 'Limit', 'Rulebooks', 'Result', 'DayResult', 'score', 'Score',
            'schema', 'validate', 'unmapped', 'resource_shift_factors', 'examples', 'SCHEMA_VERSION', '__version__']

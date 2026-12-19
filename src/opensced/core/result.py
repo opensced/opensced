@@ -20,6 +20,7 @@ class Result:
     solved           False if the program had no solution; `status` says why
     uncapped         the system lambda and reserve prices before the rulebook's price cap was applied
     reference_prices each resource's price in step 1 of a two-step clearing; step1 is that step's Result
+    extras           what parts of your own returned, by name (see opensced.Part)
 
     node_prices()    price at every node
     summary()        a few lines to print"""
@@ -40,6 +41,7 @@ class Result:
     uncapped: dict = field(default_factory=dict, repr=False)
     reference_prices: pd.Series | None = None
     step1: object = field(default=None, repr=False)
+    extras: dict = field(default_factory=dict, repr=False)
     _inputs: object = field(default=None, repr=False)
 
     def node_prices(self, shift_factors=None):

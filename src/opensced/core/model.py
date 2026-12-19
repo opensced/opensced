@@ -1,6 +1,7 @@
 """clear(): one interval's inputs and a rulebook in, prices and dispatch out.
 
-The clearing is one linear program, solved with HiGHS. core/features holds its parts:
+The clearing is one linear program, solved with HiGHS. It is built from parts (core/parts.py), whose maths is in
+core/features:
 
   minimize    energy offer cost + reserve offer cost - value of reserves bought on the demand curves
               + shortage_price x shortfall - surplus_price x surplus + max_shadow_price x constraint violations
@@ -13,7 +14,8 @@ import numpy as np
 import pandas as pd
 
 from opensced.core import tables
-from opensced.core.features import balance, mitigation, network, reserves, storage
+from opensced.core.features import balance, mitigation
+from opensced.core.parts import check as check_parts, in_use
 from opensced.core.program import Program
 from opensced.core.result import Result
 from opensced.core.rules import Rules
@@ -44,55 +46,41 @@ def _prepare(inputs, rules, focus=None):
     return S
 
 
-def _storage_state(S, inputs, efficiency=1.0):
-    n = S['n']
-    S['esr'], S['head'], S['room'], S['eff'] = np.zeros(n, bool), np.full(n, np.inf), np.full(n, np.inf), np.full(n, float(efficiency))
-    st = inputs.storage
-    if st is None or not len(st):
-        return
-    i = st['resource'].map(S['at'])
-    ok = i.notna().to_numpy()
-    i = i[ok].astype(int).to_numpy()
-    soc, mn, mx = (pd.to_numeric(st[c], errors='coerce').to_numpy(float)[ok] for c in ('soc', 'soc_min', 'soc_max'))
-    good = np.isfinite(soc) & S['disp'][i]
-    S['esr'][i[good]] = True
-    S['head'][i[good]], S['room'][i[good]] = (soc - mn)[good], (mx - soc)[good]
-    if 'efficiency' in st:
-        eff = pd.to_numeric(st['efficiency'], errors='coerce').to_numpy(float)[ok]
-        S['eff'][i[good]] = np.where(np.isfinite(eff) & (eff > 0), eff, float(efficiency))[good]
-
-
-def clear(inputs, rules=None, check=True):
+def clear(inputs, rules=None, check=True, parts=None):
     """Clear one interval.
 
         result = clear(inputs)                      # default rulebook: energy and network
         result = clear(inputs, rules=my_rules)
+        result = clear(inputs, parts=[*opensced.default_parts(), MyPart()])
 
     inputs  an opensced.Inputs (see opensced.schema())
     rules   an opensced.Rules. Markets supply dated ones: opensced.market('ercot').rules.on('2026-08-12')
     check   validate the tables first. Turn off inside a loop once the inputs are known to be clean.
+    parts   the parts the clearing is built from, in order (see opensced.Part). Default: opensced.default_parts()
 
     Reserves are cleared when the rulebook has products and inputs.reserve_demand is given. Constraints are enforced
     when inputs.constraints is given. -> opensced.Result"""
     rules = rules or Rules()
     if check:
         tables.validate(inputs, rules.product_names or None, rules.demand_names or None)
+    parts = check_parts(parts)
     if not rules.two_step or inputs.mitigated:
-        return _clear_once(inputs, rules)
-    first = _clear_once(mitigation.competitive_only(inputs), rules)      # step 1: reference prices
+        return _clear_once(inputs, rules, parts)
+    first = _clear_once(mitigation.competitive_only(inputs), rules, parts)      # step 1: reference prices
     if not first.solved:
         return first
     first._inputs = inputs                                               # price resources with the full shift-factor table
     reference = first.resource_prices().rename('reference_price')
-    second = _clear_once(inputs.copy(energy_offers=mitigation.mitigate(inputs, reference, rules), mitigated=True), rules)
+    second = _clear_once(inputs.copy(energy_offers=mitigation.mitigate(inputs, reference, rules), mitigated=True), rules, parts)
     second.reference_prices, second.step1 = reference, first
     return second
 
 
-def _clear_once(inputs, rules):
+def _clear_once(inputs, rules, parts=None):
     """the program for the offers as given: solved, then solved again with each resource's curve cut finer around
     where it landed (rules.block_refine passes), so sloped offer curves are priced where they are actually met."""
-    result, focus, step = _solve(inputs, rules, None), {}, rules.block_mw
+    parts = check_parts(parts)
+    result, focus, step = _solve(inputs, rules, None, parts), {}, rules.block_mw
     for _ in range(0 if rules.offer_curves == 'exact' else rules.block_refine):
         if not result.solved:
             break
@@ -100,40 +88,34 @@ def _clear_once(inputs, rules):
         lo, hi = result._range                                           # a resource at a limit is cut finer too: where its
         for name, mw in result.dispatch[hi - lo > rules.tolerance_mw].items():   # curve slopes away from the limit, the first
             focus.setdefault(name, []).append((float(mw), step, fine))   # coarse step may be all that kept it there
-        result, step = _solve(inputs, rules, focus), fine
+        result, step = _solve(inputs, rules, focus, parts), fine
     return result
 
 
-def _solve(inputs, rules, focus):
-    """one solve of the program."""
+FIELDS = ('shadow_prices', 'violations', 'reserve_awards', 'reserve_prices', 'reserve_bought')   # outputs Result has a place for
+
+
+def _solve(inputs, rules, focus, parts):
+    """one solve of the program: every part in use adds its variables, then its rows; the program is solved; every
+    part reads its answers back."""
     S = _prepare(inputs, rules, focus)
-    with_reserves = rules.has('reserves') and bool(rules.products) and inputs.reserve_demand is not None
-    S['cons'], S['sf'] = network.matrix(S, inputs, rules.shift_factor_cutoff) if rules.has('network') else (None, None)
+    parts = in_use(parts, inputs, rules)
+    for part in parts:
+        part.prepare(S, inputs, rules)
     P = Program()
-    balance.variables(P, S, rules)
-    if with_reserves:
-        S['cap'], S['OB'] = reserves.limits(S, inputs, rules)
-        _storage_state(S, inputs, rules.storage_charge_efficiency)
-        if not rules.has('storage'):
-            S['esr'][:] = False
-        reserves.award_variables(P, S, rules)
-        storage.variables(P, S, rules)
-        reserves.offer_variables(P, S, rules)
-        reserves.demand_variables(P, S, inputs, rules)
-    if S['cons'] is not None:
-        network.variables(P, S)
-    if with_reserves:
-        reserves.resource_rows(P, S, rules)
-        storage.rows(P, S, rules)
-        reserves.offer_rows(P, S)
-        reserves.demand_rows(P, S, inputs, rules)
-    if S['cons'] is not None:
-        network.rows(P, S)
+    for part in parts:
+        part.variables(P, S, inputs, rules)
+    for part in parts:
+        part.rows(P, S, inputs, rules)
     eq, rhs = balance.equation(P, S, float(inputs.demand))
     sol = P.solve(eq, rhs, rules.solver, rules.solver_options)
     passes = 0
-    while with_reserves and rules.storage_charge_offset and sol.status == 0 and passes < rules.storage_passes and S['esr'].any():
-        lower, upper = storage.settle_direction(P, S, sol.x, rules)     # one battery, one direction
+    while sol.status == 0:                                               # a part may ask for another solve with tighter bounds
+        lower, upper = {}, {}
+        for part in parts:
+            more = part.again(P, S, sol.x, inputs, rules, passes)
+            if more:
+                lower.update(more[0]); upper.update(more[1])
         if not lower and not upper:
             break
         P.pin(lower, upper)
@@ -141,41 +123,28 @@ def _solve(inputs, rules, focus):
         if again.status != 0:
             break
         sol, passes = again, passes + 1
-    cnames = pd.Index(S['cons']['name'].to_numpy() if S['cons'] is not None else [], name='constraint')
+    none = pd.Series([], index=pd.Index([], name='constraint'), name='shadow_price', dtype=float)
     if sol.status != 0:
+        cons = S.get('cons')
+        nan = none if cons is None else pd.Series(np.nan, index=pd.Index(cons['name'].to_numpy(), name='constraint'), name='shadow_price')
         return Result(solved=False, status=str(sol.message), system_lambda=float('nan'), rules=rules, time=inputs.time,
-                      shadow_prices=pd.Series(np.nan, index=cnames, name='shadow_price'), _inputs=inputs)
-    nb = len(S['B'])
+                      shadow_prices=nan, _inputs=inputs)
+    start, nb = P.start('energy'), len(S['B'])
     p = S['lo'].copy()
-    np.add.at(p, S['B'].res.to_numpy(), sol.x[:nb])
-    duals = sol.ineqlin.marginals if P.rows else np.zeros(0)
+    np.add.at(p, S['B'].res.to_numpy(), sol.x[start:start + nb])
     slack = P.start('slack')
-    awards, prices, bought = None, None, None
-    if with_reserves:
-        cols = {}
-        for name in rules.product_names:
-            st, ln = P.var[f'r_{name}']
-            a = np.zeros(S['n'])
-            a[S['rv'][name]] = sol.x[st:st + ln]
-            cols[name] = a
-        awards = pd.DataFrame(cols, index=pd.Index(S['names'], name='resource'))
-        awards = awards[(awards.abs() > 1e-9).any(axis=1)]
-        prices = pd.Series({name: float(-duals[S['reserve_rows'][name]]) for name in rules.demand_names}, name='price')
-        bought = pd.Series({name: float(sol.x[P.var[f'q_{name}'][0]:sum(P.var[f'q_{name}'])].sum()) for name in rules.demand_names}, name='mw')
-    violation = None
-    if S['cons'] is not None:
-        v = P.start('violation')
-        violation = pd.Series(sol.x[v:v + len(cnames)], index=cnames, name='violation_mw')
+    out, extras = {'shadow_prices': none}, {}
+    for part in parts:
+        for key, value in (part.results(P, sol, S, inputs, rules) or {}).items():
+            (out if key in FIELDS else extras)[key] = value
     lam = float(sol.eqlin.marginals[0])
-    cap = rules.cap
+    cap, prices = rules.cap, out.get('reserve_prices')
     uncapped = {'system_lambda': lam, 'reserve_prices': prices}
-    if cap is not None:                                                  # prices are capped after the solve
-        prices = None if prices is None else prices.clip(upper=cap)
-    out = Result(
+    if cap is not None and prices is not None:                           # prices are capped after the solve
+        out['reserve_prices'] = prices.clip(upper=cap)
+    res = Result(
         solved=True, status='ok', system_lambda=lam if cap is None else min(lam, cap), uncapped=uncapped, rules=rules, time=inputs.time,
-        shadow_prices=pd.Series([float(-duals[k]) for k in S.get('net_rows', [])], index=cnames, name='shadow_price', dtype=float),
         dispatch=pd.Series(p, index=pd.Index(S['names'], name='resource'), name='mw'),
-        reserve_awards=awards, reserve_prices=prices, reserve_bought=bought, violations=violation,
-        shortfall=float(sol.x[slack]), surplus=float(sol.x[slack + 1]), cost=float(sol.fun), _inputs=inputs)
-    out._range = (S['lo'], S['hi'])
-    return out
+        shortfall=float(sol.x[slack]), surplus=float(sol.x[slack + 1]), cost=float(sol.fun), extras=extras, _inputs=inputs, **out)
+    res._range = (S['lo'], S['hi'])
+    return res

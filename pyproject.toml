@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "opensced"
-version = "0.2.0"
+version = "0.3.0"
 description = "An open market-clearing engine for power markets: offers, limits, reserve demand and network constraints in; prices at every node out. First market: ERCOT real-time co-optimization."
 readme = "README.md"
 requires-python = ">=3.10"

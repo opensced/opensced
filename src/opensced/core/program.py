@@ -15,6 +15,7 @@ class Program:
         self._r, self._c, self._v, self._b = [], [], [], []
         self.rows = 0
         self._lower, self._upper = {}, {}     # bounds set after building: variable index -> value
+        self.balance = {}                     # variables in the power balance beside the energy blocks: index -> coefficient
 
     def add(self, name, cost, upper, quad=None):
         """A group of variables, each in [0, upper], costing cost x + 1/2 quad x^2. -> index of the first one."""
@@ -37,6 +38,11 @@ class Program:
         self._b.append(rhs)
         self.rows += 1
         return self.rows - 1
+
+    def in_balance(self, cols, vals):
+        """Put variables into the power balance: +1 for a MW that serves demand, -1 for a MW that adds to it."""
+        for c, v in zip(cols, vals):
+            self.balance[int(c)] = self.balance.get(int(c), 0.0) + float(v)
 
     def pin(self, lower=None, upper=None):
         """Tighten bounds on single variables: {index: new lower bound}, {index: new upper bound}."""

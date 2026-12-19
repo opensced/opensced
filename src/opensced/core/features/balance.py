@@ -68,7 +68,10 @@ def variables(P, S, rules):
 
 def equation(P, S, demand):
     eq = np.zeros(P.n)
-    eq[:len(S['B'])] = 1.0
+    e = P.start('energy')
+    eq[e:e + len(S['B'])] = 1.0
+    for k, v in P.balance.items():                                       # what other parts put into the balance
+        eq[k] = v
     st = P.start('slack')
     eq[st], eq[st + 1] = 1.0, -1.0
     return eq, demand - S['lo'].sum()

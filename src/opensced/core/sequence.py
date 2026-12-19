@@ -181,7 +181,7 @@ def carry_forward(inputs, previous, rules, carry=CARRY, hours=None, anchor=(), s
     return out
 
 
-def clear_sequence(intervals, rules=None, carry=CARRY, progress=False, anchor=(), sparse=False):
+def clear_sequence(intervals, rules=None, carry=CARRY, progress=False, anchor=(), sparse=False, parts=None):
     """Clear intervals in order, carrying state from each into the next.
 
         intervals   Inputs in time order (or callables returning Inputs, to build each one only when it is needed)
@@ -192,6 +192,7 @@ def clear_sequence(intervals, rules=None, carry=CARRY, progress=False, anchor=()
         sparse      True, or the step in hours, when only some of the market's intervals are given and each stands
                     for the time until the next: ramp ranges and battery energy are sized for the whole step.
                     See the module notes
+        parts       the parts every clearing is built from (see opensced.Part). Default: opensced.default_parts()
     The time between intervals is taken from their `time` when both have one. An interval that does not solve breaks
     the chain: the next one starts from its own tables. -> opensced.DayResult"""
     out, previous = {}, None
@@ -208,7 +209,7 @@ def clear_sequence(intervals, rules=None, carry=CARRY, progress=False, anchor=()
         x = carry_forward(x, previous, r, carry, hours, anchor, sparse=bool(sparse))
         if step is not None and step > r.interval_hours * 1.01:
             r = dataclasses.replace(r, interval_hours=step)                # a battery must cover the whole step
-        res = clear(x, r)
+        res = clear(x, r, parts=parts)
         out[x.time if x.time is not None else k] = res
         previous = res if res.solved else None
         if progress and (k + 1 == len(items) or (k + 1) % 24 == 0):

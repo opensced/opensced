@@ -29,11 +29,11 @@ class Market:
     def read_day(self, folder):
         return self.adapter.read_day(folder)
 
-    def clear(self, inputs, rules=None, check=True):
+    def clear(self, inputs, rules=None, check=True, parts=None):
         """Clear one interval. rules: defaults to the rulebook in force at inputs.time (the latest if it has none)."""
-        return clear(inputs, self.rules_for(inputs.time, rules), check=check)
+        return clear(inputs, self.rules_for(inputs.time, rules), check=check, parts=parts)
 
-    def clear_day(self, day, shift_factors=None, resource_nodes=None, rules=None, times=None, progress=True, carry=(), anchor=None, commit=False, sparse=False, **options):
+    def clear_day(self, day, shift_factors=None, resource_nodes=None, rules=None, times=None, progress=True, carry=(), anchor=None, commit=False, sparse=False, parts=None, **options):
         """Clear every interval of a day.
 
         day             what read_day() returned, or any iterable of Inputs
@@ -55,6 +55,7 @@ class Market:
                         is. The schedule is kept on the result as .schedule
         sparse          True, or the step in hours, when `times` are further apart than the market's interval and each
                         stands for the time until the next (see opensced.clear_sequence). Needs `carry`
+        parts           the parts every clearing is built from (see opensced.Part). Default: opensced.default_parts()
         options         passed to the market's adapter, e.g. controllable_loads=False for ERCOT
         -> opensced.DayResult"""
         sf_at = lambda t: shift_factors[t] if isinstance(shift_factors, dict) else shift_factors
@@ -92,12 +93,12 @@ class Market:
             from opensced.core.sequence import ANCHOR, clear_sequence
             if anchor is None:
                 anchor = tuple(a for a in ANCHOR if a in carry) if hasattr(day, 'inputs') and hasattr(day, 'times') else ()
-            out = clear_sequence([make for _, make in source], lambda t: self.rules_for(t, rules), carry, progress, anchor, sparse)
+            out = clear_sequence([make for _, make in source], lambda t: self.rules_for(t, rules), carry, progress, anchor, sparse, parts)
             out.schedule = schedule
             return out
         out, n = {}, len(source)
         for k, (t, make) in enumerate(source):
-            out[t] = clear(make(), self.rules_for(t, rules))
+            out[t] = clear(make(), self.rules_for(t, rules), parts=parts)
             if progress and (k + 1 == n or (k + 1) % 24 == 0):
                 print(f'  cleared {k + 1:,} of {n:,} intervals', flush=True)
         out = DayResult(out)
